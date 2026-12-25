@@ -86,6 +86,7 @@ namespace {
 // a freeze report showed the watchdog's own few ms on every thread and a spinning thread looked idle (#1163).
 void thread_cpu(ThreadObj* t, uint64_t& user, uint64_t& kernel) {
     user = kernel = 0;
+    if (!t->started.load(std::memory_order_acquire)) return;
     if (t->exited.load()) {
         user = t->cpu_ns / 100;   // written when the thread exits
         return;
@@ -240,13 +241,13 @@ HANDLE CreateToolhelp32Snapshot(DWORD flags, DWORD) {
         return nullptr;
     }
     auto* s = new SnapshotObj();
-    s->tids.push_back(self_tid());
+    snapshot_tids(s->tids);
     return s;
 }
 
 BOOL Thread32First(HANDLE h, PTHREADENTRY32 te) {
     auto* s = as<SnapshotObj>(h, Kind::Snapshot);
-    if (!s || !te) {
+    if (!s || !te || s->tids.empty()) {
         SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
     }

@@ -13,8 +13,10 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -85,8 +87,24 @@ Ring g_ring;
 constexpr uint64_t kRingAlign = 256;       // >= every nonCoherentAtomSize and copy alignment in practice
 
 bool ring_wanted() {
-    static const bool on = config_get_bool("nvn", "pool_ring", true);
-    return facts::kPhone && diag::ab("pool_ring", on);
+    static const bool on = [] {
+        if (!facts::kPhone) return false;
+        const std::string v = config_get_str("nvn", "pool_ring", "auto");
+        if (v == "0" || v == "false" || v == "off") return false;
+        if (v == "1" || v == "true" || v == "on") return true;
+        const VkPhysicalDeviceProperties& props = device().properties();
+        // Guarded workaround for Mali-G720-Immortalis MC12 (Galaxy Tab S10 Ultra, r44p1, Dittobyte/Recompia#1478):
+        // fall back to coherent shadow-buffer landings instead of the host-cached non-coherent landing ring.
+        if (props.vendorID == 0x13b5 && std::strstr(props.deviceName, "Mali-G720-Immortalis MC12") != nullptr) {
+            NXLOG_I(kTag,
+                    "pool landing ring: off on %s (auto workaround for #1478: landings read coherent shadow buffers; "
+                    "[nvn] pool_ring = true overrides)",
+                    props.deviceName);
+            return false;
+        }
+        return true;
+    }();
+    return diag::ab("pool_ring", on);
 }
 
 // Render thread. Made the first time it is wanted; false when it cannot be.

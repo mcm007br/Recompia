@@ -206,6 +206,7 @@ void consume(Obj* o);
 DWORD self_tid();
 ThreadObj* self_thread();   // the calling thread's object, created on first use
 ThreadObj* thread_if_known();   // the calling thread's object, or nullptr; never allocates (callable from a signal handler)
+void snapshot_tids(std::vector<DWORD>& out);   // live host thread ids (CreateToolhelp32Snapshot / thread_cpu)
 
 #if defined(__linux__)
 // ---- stopping a running thread (os_posix_suspend.cpp) --------------------------------------------------------------

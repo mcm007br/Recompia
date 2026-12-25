@@ -18,6 +18,7 @@
 #include "core/pkp_journal.h"
 #include "core/pkp_journal_watch.h"
 #include "core/pkp_layout.h"
+#include "nxrt/diag.h"
 #include "nxrt/log.h"
 
 namespace nxrt::games::pkp::journal {
@@ -52,6 +53,11 @@ struct Poll {
 };
 Poll g_poll;
 std::atomic<double> g_t0{-1.0};     // g_poll.t0 while the record is active, for the hooks (a hook may run on another thread than the poll)
+// Boot-stall diagnostic (#1478, PROJECT.md 6.8): if boot/splash (kind 0) stays at stage 0, phase idle for 60 s without advancing,
+// log a one-shot dump of all registered guest threads so the next tester log settles which thread is stalled and where.
+std::atomic<double> g_boot_submit_t{-1.0};
+std::atomic<bool> g_boot_past{false};
+std::atomic<bool> g_boot_stall_dumped{false};
 
 // A site that can run every frame in a session: one line per key change, the repeat count on a change and every 30 s at most.
 struct Dedupe {
@@ -400,6 +406,23 @@ void drop_check(::Ctx* c) {
     if (d.have) rec.note("%u calls since the last line (%s key)", d.n, key == d.key ? "same" : "previous");
     rec.step();
     rec.write();
+    const uint8_t stage = g ? guest::rd<uint8_t>(g + layout::kStateStage) : 0;
+    if (stage != 0 || phase != kIdle) {
+        g_boot_past.store(true, std::memory_order_relaxed);
+    } else if (!g_boot_past.load(std::memory_order_relaxed)) {
+        const double bt = g_boot_submit_t.load(std::memory_order_relaxed);
+        if (bt >= 0.0 && t - bt >= 60.0 && !g_boot_stall_dumped.exchange(true, std::memory_order_relaxed)) {
+            const std::string dump = nxrt::diag_thread_dump();
+            NXLOG_W("j.travel", "boot/splash stalled at stage=0 phase=idle for %.1f s (#1478); registered thread dump:", t - bt);
+            size_t pos = 0;
+            while (pos < dump.size()) {
+                size_t eol = dump.find('\n', pos);
+                if (eol == std::string::npos) eol = dump.size();
+                if (eol > pos) NXLOG_W("j.travel", "  %s", dump.substr(pos, eol - pos).c_str());
+                pos = eol + 1;
+            }
+        }
+    }
     d.key = key;
     d.have = true;
     d.n = 0;
@@ -456,6 +479,12 @@ const char* sequence_name(uint32_t k) {
 
 void submit_sequence(::Ctx* c, const char* what, bool with_param) {
     const uint32_t k = static_cast<uint32_t>(c->x[1]);
+    if (k == 0) {
+        double expected = -1.0;
+        g_boot_submit_t.compare_exchange_strong(expected, now(), std::memory_order_relaxed);
+    } else {
+        g_boot_past.store(true, std::memory_order_relaxed);
+    }
     Rec rec(kArea, what);
     rec.in("tm=0x%llx kind=%u%s%s%s; %s; from=0x%llx", static_cast<unsigned long long>(c->x[0]), k, *sequence_name(k) ? "(" : "",
            sequence_name(k), *sequence_name(k) ? ")" : "", env_text().c_str(), static_cast<unsigned long long>(lr(c)));
@@ -497,6 +526,7 @@ void error_3103(::Ctx* c) {
 
 // Runs every frame while the title shows: deduped by (x0, x1, caller, stage, session), like drop_check.
 void past_title(::Ctx* c) {
+    g_boot_past.store(true, std::memory_order_relaxed);
     static Dedupe d;
     const uint64_t g = gm();
     const uint64_t key = (c->x[0] * 0x9e3779b97f4a7c15ull) ^ (c->x[1] * 0xc2b2ae3d27d4eb4full) ^ (lr(c) << 16) ^

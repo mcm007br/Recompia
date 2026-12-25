@@ -24,6 +24,8 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 using namespace nxos;
 
@@ -32,6 +34,57 @@ namespace {
 std::atomic<DWORD> g_next_tid{1};
 thread_local DWORD t_tid = 0;
 thread_local ThreadObj* t_self = nullptr;
+
+// Live threads known to the OS shim (CreateThread and threads that touched self_thread()). Used by
+// CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD) and OpenThread so diagnostics (thread_cpu / #1297) see every thread.
+// Immortal heap singleton so thread_local destructors at process exit never touch a destroyed mutex/vector.
+struct LiveThreads {
+    std::mutex mu;
+    std::vector<ThreadObj*> list;
+};
+
+LiveThreads& live_threads() {
+    static LiveThreads* lt = new LiveThreads();
+    return *lt;
+}
+
+void live_register(ThreadObj* t) {
+    if (!t) return;
+    LiveThreads& lt = live_threads();
+    std::lock_guard<std::mutex> lk(lt.mu);
+    retain(t);
+    lt.list.push_back(t);
+}
+
+void live_unregister(ThreadObj* t) {
+    if (!t) return;
+    bool found = false;
+    {
+        LiveThreads& lt = live_threads();
+        std::lock_guard<std::mutex> lk(lt.mu);
+        auto it = std::find(lt.list.begin(), lt.list.end(), t);
+        if (it != lt.list.end()) {
+            lt.list.erase(it);
+            found = true;
+        }
+    }
+    if (found) release(t);
+}
+
+struct SelfThreadGuard {
+    ThreadObj* owned = nullptr;
+    ~SelfThreadGuard() {
+        if (!owned) return;
+        struct timespec ts{};
+        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0)
+            owned->cpu_ns = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+        owned->exited.store(true, std::memory_order_release);
+        live_unregister(owned);
+        t_self = nullptr;
+        release(owned);
+    }
+};
+thread_local SelfThreadGuard t_self_guard;
 
 }  // namespace
 
@@ -49,14 +102,27 @@ ThreadObj* self_thread() {
         t->tid = self_tid();
         t->started.store(true, std::memory_order_relaxed);
         t_self = t;
+        t_self_guard.owned = t;
 #if defined(__linux__)
         note_kernel_tid(t);
 #endif
+        live_register(t);
     }
     return t_self;
 }
 
 ThreadObj* thread_if_known() { return t_self; }
+
+void snapshot_tids(std::vector<DWORD>& out) {
+    out.clear();
+    {
+        LiveThreads& lt = live_threads();
+        std::lock_guard<std::mutex> lk(lt.mu);
+        out.reserve(lt.list.size());
+        for (const ThreadObj* t : lt.list) out.push_back(t->tid);
+    }
+    if (out.empty()) out.push_back(self_tid());
+}
 
 }  // namespace nxos
 
@@ -104,7 +170,15 @@ HANDLE OpenThread(DWORD, BOOL, DWORD tid) {
         retain(t);
         return t;
     }
-    SetLastError(ERROR_INVALID_PARAMETER);   // no cross-thread pthread_t lookup without a mach thread port
+    LiveThreads& lt = live_threads();
+    std::lock_guard<std::mutex> lk(lt.mu);
+    for (ThreadObj* t : lt.list) {
+        if (t->tid == tid) {
+            retain(t);
+            return t;
+        }
+    }
+    SetLastError(ERROR_INVALID_PARAMETER);
     return nullptr;
 }
 
@@ -200,6 +274,7 @@ void* thread_trampoline(void* p) {
     note_kernel_tid(box.self);
 #endif
     box.self->started.store(true, std::memory_order_release);
+    live_register(box.self);
 
     // CREATE_SUSPENDED: the creator fills the guest Ctx before the thread may run (kernel/thread.cpp:146).
     if (box.self->suspend.load(std::memory_order_acquire) > 0) {
@@ -219,6 +294,7 @@ void* thread_trampoline(void* p) {
     box.self->cpu_ns = static_cast<uint64_t>(t1.tv_sec - t0.tv_sec) * 1000000000ull +
                        static_cast<uint64_t>(t1.tv_nsec - t0.tv_nsec);
     box.self->exited.store(true, std::memory_order_release);
+    live_unregister(box.self);
     wait_note();
     t_self = nullptr;
     release(box.self);
