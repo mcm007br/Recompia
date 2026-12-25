@@ -136,7 +136,12 @@ case "$VERSION" in 0.0.0) ;; [0-9]*.[0-9]*.[0-9]*) set -- "$@" "-Precompia.versi
 [ "${RECOMPIA_STABLE:-}" = 1 ] && set -- "$@" "-Precompia.stable=1"
 if [ -z "${RECOMPIA_SIGNING_DIR:-}" ]; then
     [ "${ALLOW_DEBUG_SIGNED:-0}" = 1 ] || { echo "error: no RECOMPIA_SIGNING_DIR (set ALLOW_DEBUG_SIGNED=1 for a build that is not published)" >&2; exit 1; }
-    set -- "$@" -PallowDebugSignedRelease=true
+    # Fork builds sign with the FIXED embedded key beside this script (public, personal fork only), never the
+    # runner's random debug key: Android refuses updates signed by a different key ("App not installed").
+    export RECOMPIA_SIGNING_DIR="$D/fork-signing"
+    mkdir -p "$RECOMPIA_SIGNING_DIR"
+    base64 -d "$here/fork-key.b64" > "$RECOMPIA_SIGNING_DIR/release.p12"
+    printf 'storePassword=recompia-fork\nkeyPassword=recompia-fork\nkeyAlias=recompia-fork\n' > "$RECOMPIA_SIGNING_DIR/passwords.txt"
 fi
 (cd "$app" && ANDROID_NDK_HOME=$ANDROID_NDK_HOME ./gradlew "$@")
 apk=$(ls "$app"/app/build/outputs/apk/release/*.apk | head -n 1)
