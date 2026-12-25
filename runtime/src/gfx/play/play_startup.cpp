@@ -253,6 +253,20 @@ static void cap_default_size(const DisplaySettings& d, gfx::Device* dev, int* ww
         const VkPhysicalDeviceProperties& props = dev->properties();
         if (gfx::is_mali_g720_mc12(props)) {
             const int w0 = *ww, h0 = *wh;
+            const bool console_16_9 = config_get_bool("display", "mc12_console_16_9", true);
+            if (console_16_9) {
+                const int nw = w0 >= h0 ? 1920 : 1080;
+                const int nh = w0 >= h0 ? 1080 : 1920;
+                if (w0 != nw || h0 != nh) {
+                    *ww = nw;
+                    *wh = nh;
+                    NXLOG_I(kTag,
+                            "mc12_target_cap: %s: default render targets capped to console 16:9 (%dx%d -> %dx%d; workaround for #1478; "
+                            "[display] mc12_console_16_9 = false keeps display aspect, [display] mc12_target_cap = false or [display] vram_cap = 0 turns it off)",
+                            props.deviceName, w0, h0, *ww, *wh);
+                }
+                return;
+            }
             const int max_w = w0 >= h0 ? 1920 : 1200;
             const int max_h = w0 >= h0 ? 1200 : 1920;
             if (w0 > max_w || h0 > max_h) {
@@ -380,6 +394,28 @@ bool start(const StartOptions& opt) {
                     "[memory] mc12_memory_headroom = false turns it off)",
                     st.device->properties().deviceName, static_cast<unsigned long long>(before >> 20),
                     static_cast<unsigned long long>(after >> 20));
+        }
+        // Guarded workaround for Mali-G720-Immortalis MC12 (#1478): match working 12 GB Mali-G720 MC7 phones' texture/shadow savers
+        // (PhoneDefaults.maliSavers skips >=20 GiB RAM+RAM-Plus devices, leaving full-res uncompressed BC decode & 0.5x shadows on).
+        // Explicit user/ini keys always win. Opt-out via [gfx] mc12_mali_savers = false.
+        if (mc12_device() && config_get_bool("gfx", "mc12_mali_savers", true)) {
+            std::string applied;
+            auto set_if_unset = [&](const char* sec, const char* key, const char* val) {
+                if (config_has(sec, key)) return;
+                config_set(sec, key, val);
+                if (!applied.empty()) applied += ", ";
+                applied += std::string(key) + "=" + val;
+            };
+            set_if_unset("gfx", "bc_decode_small", "true");
+            set_if_unset("gfx", "texture_cap", "2");
+            set_if_unset("gfx", "texture_cap_min_px", "256");
+            set_if_unset("gfx", "shadow_map_scale", "0.25");
+            if (!applied.empty()) {
+                NXLOG_I(kTag,
+                        "mc12_mali_savers: %s: applied Mali texture/shadow savers (%s; workaround for #1478; "
+                        "[gfx] mc12_mali_savers = false turns it off)",
+                        st.device->properties().deviceName, applied.c_str());
+            }
         }
         if (gp && gp->install_render) gp->install_render(st.base, st.settings.display, ww, wh);   // the game's display options, tone curve
     }

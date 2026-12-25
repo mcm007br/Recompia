@@ -186,11 +186,18 @@ void nvnCommandBufferBindTexturesDeferred(NVNcommandBuffer* c, NVNshaderStage st
 void nvnCommandBufferBindImagesDeferred(NVNcommandBuffer* c, NVNshaderStage stage, int first, int count, const NVNimageHandle* handles) {
     nvnCommandBufferBindImages(c, stage, first, count, handles);
 }
-// Accepted and ignored: colour reduction, stencil cull criteria and the command memory callback switch are not used by the game.
+// Accepted and ignored: colour reduction and stencil cull criteria are not used by the game.
 void nvnCommandBufferSetColorReductionEnable(NVNcommandBuffer*, NVNboolean) {}
 void nvnCommandBufferSetColorReductionThresholds(NVNcommandBuffer*, int, int) {}
 void nvnCommandBufferSetStencilCullCriteria(NVNcommandBuffer*, int, int, int) {}
-void nvnCommandBufferSetCommandMemoryCallbackEnabled(NVNcommandBuffer*, NVNboolean) {}
+// The per-buffer memory-callback switches (#1478): honoured, so a buffer whose callback the game disabled never re-enters
+// guest code on a command/control run-out; its lists take the overflow ring instead.
+void nvnCommandBufferSetCommandMemoryCallbackEnabled(NVNcommandBuffer* c, NVNboolean on) {
+    if (CommandBuffer* cb = cb_of(c)) { std::lock_guard<CbLock> lk(cb->lock); cb->cmd_cb_enabled = on != 0; }
+}
+void nvnCommandBufferSetControlMemoryCallbackEnabled(NVNcommandBuffer* c, NVNboolean on) {
+    if (CommandBuffer* cb = cb_of(c)) { std::lock_guard<CbLock> lk(cb->lock); cb->ctl_cb_enabled = on != 0; }
+}
 
 void nvnCommandBufferSetTexturePool(NVNcommandBuffer* c, const NVNtexturePool* pool) {
     TexturePool* tp = host_of<TexturePool>(pool);
@@ -380,6 +387,7 @@ void register_api_cmd_state() {
     NVN_REG(nvnCommandBufferSetColorReductionThresholds);
     NVN_REG(nvnCommandBufferSetStencilCullCriteria);
     NVN_REG(nvnCommandBufferSetCommandMemoryCallbackEnabled);
+    NVN2_REG(nvnCommandBufferSetControlMemoryCallbackEnabled);
     NVN_REG(nvnCommandBufferBindImage);
     NVN_REG(nvnCommandBufferBindImages);
     NVN_REG(nvnCommandBufferSetTexturePool);

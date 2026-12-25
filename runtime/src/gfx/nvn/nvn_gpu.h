@@ -12,6 +12,8 @@ namespace nxrt::nvn::be::gpu {
 
 // True when a Vulkan back end is running (install_backend was called with a device). The stub reports false.
 bool active();
+// True when the active Vulkan physical device is Mali-G720-Immortalis MC12 (Galaxy Tab S10 Ultra, #1478).
+bool is_mali_g720_mc12();
 // True when the Vulkan back end can show debug labels (VK_EXT_debug_utils): the debug group commands are recorded only then. The stub reports false.
 bool debug_labels();
 

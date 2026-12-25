@@ -357,6 +357,8 @@ static std::unordered_set<uint32_t> g_ui_depth;   // depth targets of passes on 
 // off for the rest of the run (g_ui_conflict), the old path: everything at the render scale, the present enlarges the frame.
 static std::unordered_set<uint32_t> g_3d_depth;
 static bool g_ui_conflict = false;
+static std::atomic<float> g_ui_native_active{0.0f};
+static std::atomic<bool> g_ui_native_mc12_capped{false};
 
 // Desktop: `auto` (the default) is on while the window is larger than the game's frame (a 4K or 1440p screen with 1080p targets), except
 // while the player's FSR 1 or NIS has only the present to enlarge the 3D picture in (the scene shown at 100%: the game's composite then
@@ -417,9 +419,23 @@ static float ui_native_scale_impl(const Texture& t) {
         // scene upscaler then enlarges the 3D picture in one step to the screen, the 2D is drawn at the screen's resolution and the present
         // copies it 1:1. The render scale never goes above it there (the game layer's resolution ceiling is at most the screen).
         // On both sides: 16:9 targets on a wider screen (a forced aspect) fit its height, never taller than the swapchain.
-        if constexpr (facts::kPhone)
+        if constexpr (facts::kPhone) {
             sc = std::max(std::min(static_cast<float>(e.width) / static_cast<float>(t.b.width), static_cast<float>(e.height) / static_cast<float>(std::max(1, t.b.height))), rs);
+            // Guarded workaround for Mali-G720-Immortalis MC12 (#1478): keep ui_native at <= 1.0x so capped window/UI depth
+            // targets do not get silently blown back up to 2960x1846 (1.542x). Opt-out via [gfx] mc12_ui_native_cap = false.
+            if (sc > 1.0f && gfx::is_mali_g720_mc12(device().properties()) && config_get_bool("gfx", "mc12_ui_native_cap", true)) {
+                const float uncapped = sc;
+                sc = std::clamp(sc, rs, 1.0f);
+                static std::atomic<bool> s_cap_logged{false};
+                g_ui_native_mc12_capped.store(true, std::memory_order_relaxed);
+                if (!s_cap_logged.exchange(true, std::memory_order_relaxed)) NXLOG_I(kTag,
+                        "mc12_ui_native_cap: %s: ui_native scale %.3f -> %.3f for window textures (%dx%d, swapchain %ux%u; workaround for #1478; "
+                        "[gfx] mc12_ui_native_cap = false turns it off)",
+                        device().properties().deviceName, uncapped, sc, t.b.width, t.b.height, e.width, e.height);
+            }
+        }
         else sc = std::clamp(static_cast<float>(e.width) / static_cast<float>(t.b.width), rs, 1.0f);
+        g_ui_native_active.store(sc, std::memory_order_relaxed);
         NXLOG_I(kTag, "ui_native: window textures (%dx%d) at scale %.3f (swapchain %ux%u, render scale %.3f): the 2D at the screen's resolution", t.b.width,
                 t.b.height, sc, e.width, e.height, rs);
     }
@@ -1254,6 +1270,43 @@ void mark_texture_cpu_dirty(Texture* t) {
 
 void texture_bound(Texture* t) { texprep::on_bound(t); }
 void texture_registered(Texture* t) { texprep::on_registered(t); }
+
+std::string tex_config_summary() {
+    if (!active()) return "nvn tex config: backend inactive\n";
+    const gfx::DeviceFeatures& ft = device().features();
+    const int64_t tcap = std::clamp<int64_t>(config_get_int("gfx", "texture_cap", 0), 0, 4);
+    const int64_t tcap_min = std::max<int64_t>(1, config_get_int("gfx", "texture_cap_min_px", 1024));
+    const bool bc_small = config_get_bool("gfx", "bc_decode_small", false);
+    const std::string bc7_dir = config_get_str("nvn", "bc7_cache", "bc7_cache");
+    std::error_code ec;
+    const bool bc7_exists = !bc7_dir.empty() && std::filesystem::exists(bc7_dir, ec);
+    const texprep::Stats tp = texprep::stats();
+    const float rs = g_render_scale.load(std::memory_order_relaxed);
+    const float ui = g_ui_native_active.load(std::memory_order_relaxed);
+    const float sh = gfx::tuning().shadow_map_scale.load(std::memory_order_relaxed);
+    char b[512];
+    std::snprintf(b, sizeof b,
+                  "nvn tex backend: gpu_comp(BC=%d ASTC=%d ETC2=%d) astc_quality=%s bc_decode_small=%d texture_cap=%lld(min=%lldpx) "
+                  "capped=%u(%.1fMiB) render_scale=%.3f ui_native=%.3f(mc12_cap=%d) shadow_scale=%.2f bc7_cache=\"%s\"(exists=%d) "
+                  "gpu_images=%llu failed=%llu uploads=%llu(%.1fMiB) bc7_tc=%llu; "
+                  "texprep(sched=%llu hits=%llu fail=%llu crash=%llu over_budget=%llu evict=%llu)\n",
+                  ft.bc ? 1 : 0, ft.astc_ldr ? 1 : 0, ft.etc2 ? 1 : 0, astc_quality_name(astc_quality()), bc_small ? 1 : 0,
+                  static_cast<long long>(tcap), static_cast<long long>(tcap_min),
+                  g_cap_count.load(std::memory_order_relaxed),
+                  static_cast<double>(g_cap_saved.load(std::memory_order_relaxed)) / (1 << 20),
+                  static_cast<double>(rs), static_cast<double>(ui),
+                  g_ui_native_mc12_capped.load(std::memory_order_relaxed) ? 1 : 0,
+                  static_cast<double>(sh), bc7_dir.c_str(), bc7_exists ? 1 : 0,
+                  static_cast<unsigned long long>(g_live_images.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(counters().textures_failed.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(counters().texture_uploads.load(std::memory_order_relaxed)),
+                  static_cast<double>(counters().texture_upload_bytes.load(std::memory_order_relaxed)) / (1 << 20),
+                  static_cast<unsigned long long>(counters().bc7_transcodes.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(tp.scheduled), static_cast<unsigned long long>(tp.hits),
+                  static_cast<unsigned long long>(tp.failed), static_cast<unsigned long long>(tp.crashes),
+                  static_cast<unsigned long long>(tp.skipped_budget), static_cast<unsigned long long>(tp.evicted));
+    return b;
+}
 
 }  // namespace gpu
 }  // namespace nxrt::nvn::be

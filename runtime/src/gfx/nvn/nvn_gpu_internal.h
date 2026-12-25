@@ -686,5 +686,9 @@ struct PoolCopyStats {
     uint64_t write_unmatched = 0, import_fallback = 0, unreadable = 0, span_writes = 0, evicted = 0;
 };
 PoolCopyStats pool_copy_stats();                      // any thread (statistics, tests)
+// Non-blocking diagnostic summaries (pipeline/shader cache provenance, texture/BC/ui_native config, swapchain & GPU stats).
+std::string pipeline_provenance_summary();
+std::string tex_config_summary();
+std::string backend_diag_summary();
 }  // namespace gpu
 }  // namespace nxrt::nvn::be

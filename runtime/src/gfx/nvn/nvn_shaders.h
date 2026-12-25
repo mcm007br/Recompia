@@ -315,6 +315,7 @@ public:
     size_t missing() const;  // hashes asked for that have no usable .spv (or do not reflect)
     bool is_open() const;
     const std::string& dir() const;
+    std::string provenance_summary() const;
 
     // Live shaders ([nvn] shader_rescan_ms): reads the rows appended to results.tsv since open() or the last rescan (a translator
     // running beside the game writes the .spv first, then its row) and forgets every miss that now has a row, so the next find() of
@@ -416,6 +417,8 @@ private:
     std::unordered_set<std::string> loose_;                            // archived hashes that also have a loose .spv (loose_mu_)
     std::unordered_set<std::string> pack_stale_;                       // pack_ hashes translated again since open() (loose_mu_)
     std::atomic<uint64_t> from_archive_{0};
+    size_t archive_loose_total_ = 0;
+    std::string setup_json_summary_;
 
     std::mutex pre_mu_;
     std::condition_variable pre_cv_;                                        // a worker finished a read / an entry was taken / stop

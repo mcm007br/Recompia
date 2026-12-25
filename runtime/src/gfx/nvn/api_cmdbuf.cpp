@@ -19,15 +19,28 @@
 // The charge then lands in the memory it added. A buffer without a callback, or whose callback added nothing, keeps the old
 // fallback: its lists go in the buffer's overflow ring (CommandBuffer::overflow_base), so every list has a region and the
 // overlap rule of nvn_cmd_handles.cpp ends it. [nvn] cmdmem_callback = false never calls the game and always falls back.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cstdio>
+#include <mutex>
+#include <string>
 
 #include "nvn_cmd.h"
+#include "nvn_gpu.h"
 #include "nvn_impl.h"
 #include "nxrt/config.h"
+#include "nxrt/diag.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
+#include "nxrt/nvn_backend.h"
+#include "nxrt/platform_facts.h"
 
 namespace nxrt::nvn {
 using namespace be;
@@ -47,6 +60,39 @@ nxrt::GaugeCounter g_command_buffers("nvn.command_buffers");
 nxrt::GaugeCounter g_command_memory("nvn.command_memory.bytes");
 std::atomic<uint64_t> g_overflow_serial{0};   // numbers the overflow rings (CommandBuffer::overflow_base)
 std::atomic<uint64_t> g_cb_calls{0}, g_cb_added{0}, g_cb_fallbacks{0};   // callbacks run, that added memory, run-outs that fell back
+std::atomic<uint64_t> g_cb_disabled_fallbacks{0};
+
+constexpr size_t kRecentCmdMem = 16;
+struct RecentCmdMem {
+    uint64_t cb_guest = 0;
+    uint64_t callback = 0;
+    uint64_t min_size = 0;
+    uint64_t cmd_before = 0, cmd_after = 0;
+    uint64_t ctl_before = 0, ctl_after = 0;
+    uint32_t tid = 0;
+    int event = 0;
+    char outcome[20] = {};
+};
+std::mutex g_cmdmem_mu;
+std::array<RecentCmdMem, kRecentCmdMem> g_recent_cmdmem{};
+uint64_t g_recent_cmdmem_seq = 0;
+std::atomic<uint32_t> g_cb_run_logs{0}, g_cb_fb_logs{0};
+
+void note_cmdmem(uint64_t cb_guest, uint64_t callback, int event, uint64_t min_size,
+                 uint64_t cmd_before, uint64_t cmd_after, uint64_t ctl_before, uint64_t ctl_after, const char* outcome) {
+    std::lock_guard<std::mutex> lk(g_cmdmem_mu);
+    RecentCmdMem& e = g_recent_cmdmem[static_cast<size_t>(g_recent_cmdmem_seq++ % kRecentCmdMem)];
+    e.cb_guest = cb_guest;
+    e.callback = callback;
+    e.min_size = min_size;
+    e.cmd_before = cmd_before;
+    e.cmd_after = cmd_after;
+    e.ctl_before = ctl_before;
+    e.ctl_after = ctl_after;
+    e.tid = static_cast<uint32_t>(GetCurrentThreadId());
+    e.event = event;
+    std::snprintf(e.outcome, sizeof e.outcome, "%s", outcome ? outcome : "?");
+}
 
 struct CmdMemGauges {
     CmdMemGauges() {
@@ -63,8 +109,23 @@ struct CmdMemGauges {
 CmdMemGauges g_cmdmem_gauges;
 
 bool callback_enabled() {
-    static const bool on = config_get_bool("nvn", "cmdmem_callback", true);
-    return on;
+    if (config_has("nvn", "cmdmem_callback")) {
+        static const bool explicit_on = config_get_bool("nvn", "cmdmem_callback", true);
+        return explicit_on;
+    }
+    // Guarded workaround for Mali-G720-Immortalis MC12 (#1478): keep command/control run-outs on the host overflow ring
+    // instead of re-entering the guest command-memory callback mid-load (seen at 31.775s, 4.7s before the GT1G null).
+    // Overridable via [nvn] cmdmem_callback = true.
+    if (facts::kPhone && gpu::active() && gpu::is_mali_g720_mc12() && config_get_bool("nvn", "mc12_cmdmem_callback_off", true)) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            NXLOG_I("nvn",
+                    "cmdmem_callback: off on Mali-G720-Immortalis MC12 (using overflow ring; workaround for #1478; "
+                    "[nvn] cmdmem_callback = true turns it back on)");
+        }
+        return false;
+    }
+    return true;
 }
 
 // The queued callback of this thread (one buffer at a time: the thunk runs it when the NVN call returns).
@@ -86,16 +147,33 @@ struct CallbackScope {
 };
 
 // A run-out with no callback to call: the recording continues in the overflow ring (EndRecording).
-void fall_back(CommandBuffer* cb, int event) {
+void fall_back(CommandBuffer* cb, int event, const char* why = "fallback", uint64_t min_size = 0) {
     if (event == kEventCommand) { cb->cmd_full = true; cb->pend_cmd = 0; }
     else { cb->ctl_full = true; cb->pend_ctl = 0; }
     g_cb_fallbacks.fetch_add(1, std::memory_order_relaxed);
+    note_cmdmem(cb->guest, cb->callback, event, min_size, cb->command_total, cb->command_total, cb->control_total, cb->control_total, why);
+    if (g_cb_fb_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        NXLOG_I("nvn", "cmdmem fallback (%s): cmdbuf 0x%llx \"%s\", callback 0x%llx, %s, min %llu; command %llu/%llu, control %llu/%llu",
+                why, static_cast<unsigned long long>(cb->guest), cb->label.c_str(), static_cast<unsigned long long>(cb->callback),
+                event == kEventCommand ? "command" : "control", static_cast<unsigned long long>(min_size),
+                static_cast<unsigned long long>(cb->command_used), static_cast<unsigned long long>(cb->command_total),
+                static_cast<unsigned long long>(cb->control_used), static_cast<unsigned long long>(cb->control_total));
+    }
 }
 
 // Queues the callback for `event`. Caller holds the buffer's lock (or has exclusive use of it).
 void request(CommandBuffer* cb, int event, uint64_t min_size) {
-    if (!cb->callback || !cb->guest || !callback_enabled() || in_callback() || (t_pending.cb && t_pending.cb != cb)) {
-        fall_back(cb, event);
+    if (!cb->callback || !cb->guest) {
+        fall_back(cb, event, "no_cb", min_size);
+        return;
+    }
+    if (!callback_enabled() || (event == kEventCommand ? !cb->cmd_cb_enabled : !cb->ctl_cb_enabled)) {
+        g_cb_disabled_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        fall_back(cb, event, "disabled", min_size);
+        return;
+    }
+    if (in_callback() || (t_pending.cb && t_pending.cb != cb)) {
+        fall_back(cb, event, "reentrant", min_size);
         return;
     }
     t_pending.cb = cb;
@@ -164,16 +242,13 @@ void note_family(const CommandBuffer* cb, uint64_t callback, int event, uint64_t
             static_cast<unsigned long long>(cb->command_total), static_cast<unsigned long long>(cb->control_total));
 }
 
-// Calls a guest function with four arguments from inside a thunk; the thunk's registers (its result in x0) are kept.
+// Calls a guest function with four arguments from inside a thunk; preserves the full guest context across the callback.
 void gcall4(::Ctx* c, uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
-    uint64_t save[9];
-    std::memcpy(save, c->x, sizeof save);
-    const uint64_t lr = c->x[30], f = c->fn;
+    const ::Ctx saved = *c;
     c->x[0] = a0; c->x[1] = a1; c->x[2] = a2; c->x[3] = a3;
     dispatch_call(c, fn);
-    std::memcpy(c->x, save, sizeof save);
-    c->x[30] = lr;
-    c->fn = f;
+    *c = saved;
+    c->ex_addr = ~0ull;   // clear any interrupted exclusive monitor after nested guest execution
 }
 
 // Caller holds the buffer's lock (or has exclusive use of it).
@@ -313,12 +388,14 @@ void abi::cmdmem_run_pending(::Ctx* c) {
     CommandBuffer* cb = p.cb;
     for (int event : {kEventCommand, kEventControl}) {
         if (event == kEventCommand ? !p.cmd : !p.ctl) continue;
-        uint64_t fn = 0, data = 0, serial = 0;
+        uint64_t fn = 0, data = 0, serial = 0, cmd_before = 0, ctl_before = 0;
         {
             std::lock_guard<CbLock> lk(cb->lock);
             fn = cb->callback;
             data = cb->callback_data;
             serial = event == kEventCommand ? cb->cmd_serial : cb->ctl_serial;
+            cmd_before = cb->command_total;
+            ctl_before = cb->control_total;
             if (!fn || (event == kEventCommand ? !cb->pend_cmd : !cb->pend_ctl)) continue;
         }
         const uint64_t min_size = event == kEventCommand ? p.cmd_min : p.ctl_min;
@@ -328,24 +405,42 @@ void abi::cmdmem_run_pending(::Ctx* c) {
             const CallbackScope scope;
             gcall4(c, fn, cb->guest, static_cast<uint64_t>(event), min_size, data);
         }
-        std::lock_guard<CbLock> lk(cb->lock);
-        if (event == kEventCommand) {
-            const uint64_t n = cb->pend_cmd;
-            cb->pend_cmd = 0;
-            if (cb->cmd_serial != serial && cb->command_used + n <= cb->command_total) {
-                cb->command_used += n;   // the commands that did not fit are in the new block
-                g_cb_added.fetch_add(1, std::memory_order_relaxed);
+        bool added = false;
+        uint64_t cmd_after = 0, ctl_after = 0;
+        {
+            std::lock_guard<CbLock> lk(cb->lock);
+            cmd_after = cb->command_total;
+            ctl_after = cb->control_total;
+            if (event == kEventCommand) {
+                const uint64_t n = cb->pend_cmd;
+                cb->pend_cmd = 0;
+                if (cb->cmd_serial != serial && cb->command_used + n <= cb->command_total) {
+                    cb->command_used += n;   // the commands that did not fit are in the new block
+                    g_cb_added.fetch_add(1, std::memory_order_relaxed);
+                    added = true;
+                } else {
+                    fall_back(cb, event, "cb_no_mem", min_size);
+                }
             } else {
-                fall_back(cb, event);
+                const uint64_t n = cb->pend_ctl;
+                cb->pend_ctl = 0;
+                if (cb->ctl_serial != serial && cb->control_used + n <= control_end(cb)) {
+                    cb->control_used += n;
+                    g_cb_added.fetch_add(1, std::memory_order_relaxed);
+                    added = true;
+                } else {
+                    fall_back(cb, event, "cb_no_mem", min_size);
+                }
             }
-        } else {
-            const uint64_t n = cb->pend_ctl;
-            cb->pend_ctl = 0;
-            if (cb->ctl_serial != serial && cb->control_used + n <= control_end(cb)) {
-                cb->control_used += n;
-                g_cb_added.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                fall_back(cb, event);
+        }
+        if (added) {
+            note_cmdmem(cb->guest, fn, event, min_size, cmd_before, cmd_after, ctl_before, ctl_after, "added");
+            if (g_cb_run_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+                NXLOG_I("nvn", "cmdmem callback added (%s): cmdbuf 0x%llx, callback 0x%llx, min %llu; command %llu -> %llu, control %llu -> %llu",
+                        event == kEventCommand ? "command" : "control", static_cast<unsigned long long>(cb->guest),
+                        static_cast<unsigned long long>(fn), static_cast<unsigned long long>(min_size),
+                        static_cast<unsigned long long>(cmd_before), static_cast<unsigned long long>(cmd_after),
+                        static_cast<unsigned long long>(ctl_before), static_cast<unsigned long long>(ctl_after));
             }
         }
     }
@@ -466,6 +561,8 @@ ptrdiff_t nvnCommandBufferGetCopyImageStride(const NVNcommandBuffer* c) { const 
 }  // namespace
 
 void register_api_cmdbuf() {
+    static const bool report_registered = (diag_add_report(&cmdmem_report), true);
+    (void)report_registered;
     NVN_REG(nvnCommandBufferInitialize);
     NVN_REG(nvnCommandBufferFinalize);
     NVN_REG(nvnCommandBufferSetDebugLabel);
@@ -491,6 +588,40 @@ void register_api_cmdbuf() {
     NVN_REG(nvnCommandBufferGetCopyRowStride);
     NVN_REG(nvnCommandBufferGetCopyImageStride);
     NVN2_REG(nvnCommandBufferSetRecordingMode);
+}
+
+std::string cmdmem_report() {
+    std::string out;
+    char b[320];
+    std::snprintf(b, sizeof b, "nvn cmdmem: callback=%s, calls=%llu, added=%llu, fallbacks=%llu (disabled=%llu)\n",
+                  callback_enabled() ? "on" : "off",
+                  static_cast<unsigned long long>(g_cb_calls.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_cb_added.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_cb_fallbacks.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_cb_disabled_fallbacks.load(std::memory_order_relaxed)));
+    out += b;
+    std::unique_lock<std::mutex> lk(g_cmdmem_mu, std::try_to_lock);
+    if (!lk.owns_lock()) {
+        out += "nvn cmdmem recent: (busy)\n";
+        return out;
+    }
+    if (g_recent_cmdmem_seq) {
+        out += "nvn cmdmem recent (oldest to newest):\n";
+        const uint64_t count = std::min<uint64_t>(g_recent_cmdmem_seq, kRecentCmdMem);
+        const uint64_t start = g_recent_cmdmem_seq - count;
+        for (uint64_t i = start; i < g_recent_cmdmem_seq; ++i) {
+            const RecentCmdMem& e = g_recent_cmdmem[static_cast<size_t>(i % kRecentCmdMem)];
+            std::snprintf(b, sizeof b,
+                          "  [tid %u] %s %s min=%llu cb=0x%llx fn=0x%llx cmd=%llu->%llu ctl=%llu->%llu\n",
+                          e.tid, e.event == kEventCommand ? "cmd" : "ctl", e.outcome,
+                          static_cast<unsigned long long>(e.min_size), static_cast<unsigned long long>(e.cb_guest),
+                          static_cast<unsigned long long>(e.callback), static_cast<unsigned long long>(e.cmd_before),
+                          static_cast<unsigned long long>(e.cmd_after), static_cast<unsigned long long>(e.ctl_before),
+                          static_cast<unsigned long long>(e.ctl_after));
+            out += b;
+        }
+    }
+    return out;
 }
 
 }  // namespace nxrt::nvn

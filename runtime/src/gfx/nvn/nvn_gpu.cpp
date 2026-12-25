@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <condition_variable>
 #include <cstring>
@@ -1420,6 +1421,7 @@ bool wait_serial_grace(uint64_t serial, uint64_t grace_ns, WaitTimes* times) {
 
 // ---- gpu.h ---------------------------------------------------------------------------------------------------------------
 bool active() { return g != nullptr; }
+bool is_mali_g720_mc12() { return g && g->dev && gfx::is_mali_g720_mc12(g->dev->properties()); }
 void cpu_will_read(uint64_t addr, uint64_t size) {
     if (g && out_any()) out_fetch(addr, size, false);
 }
@@ -1989,6 +1991,37 @@ void tear_down() {
 bool init_for_test(gfx::Device& dev, gfx::Renderer* renderer) { return bring_up(dev, renderer, nullptr, false); }
 void shutdown_for_test() { tear_down(); }
 
+std::string backend_diag_summary() {
+    std::string out;
+    if (!g || !g->dev) return "nvn gpu backend: inactive\n";
+    const VkPhysicalDeviceProperties& p = g->dev->properties();
+    const gfx::DeviceFeatures& f = g->dev->features();
+    char b[512];
+    std::snprintf(b, sizeof b,
+                  "nvn gpu device: %s (%04x:%08x api=%u.%u.%u drv=0x%x); feats(geom=%d f64=%d i64=%d dualSrc=%d logicOp=%d multiVp=%d "
+                  "descIdx=%d hostImport=%d ahb=%d pushDesc=%d fbLoop=%d)\n",
+                  p.deviceName, p.vendorID, p.deviceID, VK_VERSION_MAJOR(p.apiVersion), VK_VERSION_MINOR(p.apiVersion),
+                  VK_VERSION_PATCH(p.apiVersion), p.driverVersion, f.geometry_shader ? 1 : 0, f.shader_float64 ? 1 : 0,
+                  f.shader_int64 ? 1 : 0, f.dual_src_blend ? 1 : 0, f.logic_op ? 1 : 0, f.multi_viewport ? 1 : 0,
+                  f.descriptor_indexing ? 1 : 0, f.external_memory_host ? 1 : 0, f.ahb_import ? 1 : 0,
+                  f.push_descriptor ? 1 : 0, f.attachment_feedback_loop ? 1 : 0);
+    out += b;
+    if (g->rend) {
+        const VkExtent2D ext = g->rend->extent();
+        const gfx::RendererStats rs = g->rend->stats();
+        std::snprintf(b, sizeof b,
+                      "nvn swapchain: %ux%u images=%u fmt=%d mode=%s(req=%s) creates=%llu presents=%llu ood=%llu\n",
+                      ext.width, ext.height, g->rend->image_count(), static_cast<int>(g->rend->format()),
+                      gfx::present_mode_name(g->rend->present_mode()), gfx::present_mode_name(g->rend->requested_present_mode()),
+                      static_cast<unsigned long long>(rs.swapchain_creates), static_cast<unsigned long long>(rs.presents),
+                      static_cast<unsigned long long>(rs.out_of_date));
+        out += b;
+    }
+    out += tex_config_summary();
+    out += pipeline_provenance_summary();
+    return out;
+}
+
 }  // namespace nxrt::nvn::be::gpu
 
 namespace nxrt::nvn {
@@ -2051,5 +2084,15 @@ BackendStats backend_stats() {
 }
 
 std::string backend_unsupported_report() { return be::gpu::unsupported_report(); }
+
+std::string backend_diag_report() {
+    std::string out;
+    out += be::gpu::backend_diag_summary();
+    out += be::shader_cache().provenance_summary();
+    out += cmdmem_report();
+    out += be::device_info_summary();
+    out += be::texture_diag_summary();
+    return out;
+}
 
 }  // namespace nxrt::nvn

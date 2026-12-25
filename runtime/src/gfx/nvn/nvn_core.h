@@ -211,6 +211,17 @@ void texture_pool_handles_add(int64_t delta);
 std::string pool_fill_report();
 // Recent placements, any NVN creation failures, and texture-pool occupancy. Never blocks.
 std::string recent_allocs_summary();
+// Detailed texture format census, last 64 texture creates / builder-zero queries, NVN device-info answers, command-memory callback state,
+// and cache/backend provenance. Never blocks.
+void tex_note_create(const char* op, bool ok, const char* why, uint32_t tex_id, const TextureBuilderInfo& b, const char* fmt_name,
+                     uint32_t levels, uint32_t layers, uint64_t storage_size, uint64_t align, const MemoryPool* pool, bool replaced);
+void tex_note_finalize(int format);
+void device_info_note(int info, int value);
+std::string texture_diag_summary();
+std::string device_info_summary();
+// Records a texture finalisation in a small ring for recent_allocs_summary(). Any thread.
+void pool_note_finalize(const void* pool_base, uint64_t pool_size, uint64_t offset, uint64_t size,
+                        uint32_t tex_id, int w, int h, int format);
 inline uint8_t* host_ptr(uint64_t gpu_address) { return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(gpu_address)); }
 
 // The data of an NVNbuffer (0x30 bytes in the game's memory).

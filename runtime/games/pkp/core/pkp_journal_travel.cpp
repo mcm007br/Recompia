@@ -416,6 +416,7 @@ void drop_check(::Ctx* c) {
         if (bt >= 0.0 && t - bt >= 60.0 && !g_boot_stall_dumped.exchange(true, std::memory_order_relaxed)) {
             const std::string res = load_failures_report();
             const std::string pools = nvn::pool_fill();
+            const std::string backend_diag = nvn::backend_diag_report();
             const std::string dump = nxrt::diag_thread_dump();
             NXLOG_W("j.travel", "boot/splash stalled at stage=0 phase=idle for %.1f s (#1478); resource/pool state + registered thread dump:", t - bt);
             auto log_lines = [](const std::string& text) {
@@ -429,6 +430,7 @@ void drop_check(::Ctx* c) {
             };
             log_lines(res);
             log_lines(pools);
+            log_lines(backend_diag);
             log_lines(dump);
         }
     }

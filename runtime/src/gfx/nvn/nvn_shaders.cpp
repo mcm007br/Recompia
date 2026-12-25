@@ -1256,6 +1256,7 @@ void ShaderCache::archive_open() {
             if (archive_.count(n)) loose_.insert(std::move(n));
         }
     }
+    archive_loose_total_ = loose_total;
     NXLOG_I("nvn", "shader archive: %zu shaders in %zu segment(s) (%llu MiB of SPIR-V in %llu MiB)%s; %zu loose .spv file(s), %zu of them "
                    "newer than their archived copy", archive_.size(), archive_files_.size(), static_cast<unsigned long long>(raw >> 20),
             static_cast<unsigned long long>(comp >> 20), bad ? (", " + std::to_string(bad) + " unreadable segment(s) skipped").c_str() : "",
@@ -1484,6 +1485,33 @@ bool ShaderCache::open(const std::string& dir) {
     dir_ = dir;
     open_ = true;
     NXLOG_I("nvn", "shader cache %s: %zu records", dir.c_str(), lines_.size());
+    {
+        // Provenance: read sibling setup.json (written by PC/Android shader setup, bounded to 4 KiB) so logs show whether the
+        // shader cache was built locally or imported from PC and which translator/storage built it.
+        const std::filesystem::path sp = std::filesystem::path(dir).parent_path() / "setup.json";
+        std::string raw_json;
+        if (read_file(sp.string(), raw_json) && !raw_json.empty()) {
+            if (raw_json.size() > 512) raw_json.resize(512);
+            std::string flat;
+            flat.reserve(raw_json.size());
+            bool prev_space = false;
+            for (char ch : raw_json) {
+                const bool ws = (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ');
+                if (ws) {
+                    if (!prev_space && !flat.empty()) flat.push_back(' ');
+                    prev_space = true;
+                } else if (static_cast<unsigned char>(ch) >= 0x20 && static_cast<unsigned char>(ch) < 0x7f) {
+                    flat.push_back(ch);
+                    prev_space = false;
+                }
+            }
+            setup_json_summary_ = std::move(flat);
+            NXLOG_I("nvn", "shader cache provenance (%s): %s", sp.string().c_str(), setup_json_summary_.c_str());
+        } else {
+            setup_json_summary_ = "(no setup.json)";
+            NXLOG_I("nvn", "shader cache provenance (%s): absent", sp.string().c_str());
+        }
+    }
     pack_open();
     archive_open();
     start_preload();
@@ -1908,6 +1936,24 @@ bool ShaderCache::is_open() const {
 }
 
 const std::string& ShaderCache::dir() const { return dir_; }
+
+std::string ShaderCache::provenance_summary() const {
+    std::unique_lock lk(lock_, std::try_to_lock);
+    if (!lk.owns_lock()) return "nvn shader cache provenance: (busy)\n";
+    char b[512];
+    std::snprintf(b, sizeof b,
+                  "nvn shader cache: open=%d dir=\"%s\" records=%zu pack=%zu(size=%lluB) archive=%zu(segs=%zu,loose=%zu) "
+                  "loaded=%zu missing=%zu reads(pack=%llu archive=%llu files=%llu cat=%llu)\n",
+                  open_ ? 1 : 0, dir_.c_str(), lines_.size(), pack_.size(), static_cast<unsigned long long>(pack_size_),
+                  archive_.size(), archive_files_.size(), archive_loose_total_, loaded_, missing_,
+                  static_cast<unsigned long long>(pre_from_pack_.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(from_archive_.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(pre_from_files_.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(cat_hits_.load(std::memory_order_relaxed)));
+    std::string out = b;
+    if (!setup_json_summary_.empty()) out += "nvn shader cache setup.json: " + setup_json_summary_ + "\n";
+    return out;
+}
 
 // The folder of the running executable, or "" when it cannot be read.
 static std::string exe_folder() {

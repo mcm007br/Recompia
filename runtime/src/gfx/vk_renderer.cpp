@@ -393,6 +393,21 @@ struct Renderer::Impl {
     PresentMode resolve(PresentMode want) const {
         if (headless) return want;
         auto has = [&](PresentMode m) { return std::find(supported_modes.begin(), supported_modes.end(), to_vk(m)) != supported_modes.end(); };
+        // Guarded workaround for Mali-G720-Immortalis MC12 (#1478): prefer FIFO over 6-image mailbox swapchains on Android.
+        // Opt-out via [gfx] mc12_present_fifo = false.
+        if constexpr (facts::kPhone) {
+            if (want != PresentMode::Fifo && dev && gfx::is_mali_g720_mc12(dev->properties()) &&
+                config_get_bool("gfx", "mc12_present_fifo", true) && has(PresentMode::Fifo)) {
+                static std::atomic<bool> logged{false};
+                if (!logged.exchange(true, std::memory_order_relaxed)) {
+                    NXLOG_I(kTag,
+                            "mc12_present_fifo: %s: present mode %s -> fifo (avoids 6-image mailbox swapchain; workaround for #1478; "
+                            "[gfx] mc12_present_fifo = false turns it off)",
+                            dev->properties().deviceName, present_mode_name(want));
+                }
+                return PresentMode::Fifo;
+            }
+        }
         if (has(want)) return want;
         switch (want) {
             case PresentMode::Mailbox: if (has(PresentMode::Immediate)) return PresentMode::Immediate; break;

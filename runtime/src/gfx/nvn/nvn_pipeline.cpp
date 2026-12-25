@@ -260,6 +260,19 @@ VkShaderStageFlagBits stage_bit(ShaderStage s) {
 
 std::mutex g_cache_mu;
 std::atomic<bool> g_cache_ready{false};
+struct PipelineCacheProv {
+    std::string path;
+    std::string status = "uninitialized";
+    size_t file_bytes = 0;
+    size_t loaded_bytes = 0;
+    bool hdr_valid = false;
+    uint32_t hdr_vendor = 0, hdr_device = 0;
+    uint8_t hdr_uuid[8] = {};
+    uint32_t dev_vendor = 0, dev_device = 0;
+    uint8_t dev_uuid[8] = {};
+};
+PipelineCacheProv g_pc_prov;
+std::atomic<int> g_prov_ballot_fix{-1}, g_prov_quad_warp{-1}, g_prov_sg32{-1}, g_prov_loop_guard{-1};
 
 // Whether the cache data's header (VkPipelineCacheHeaderVersionOne) names this GPU and driver. Data of another one is not an error for
 // vkCreatePipelineCache: it makes an empty cache and reports success.
@@ -278,6 +291,12 @@ void ensure_cache() {
     static constexpr const char* kDefaultPipelineCache = "pipeline_cache.bin";
     if (g_cache_tried) return;
     g_cache_tried = true;
+    {
+        const VkPhysicalDeviceProperties& p = device().properties();
+        g_pc_prov.dev_vendor = p.vendorID;
+        g_pc_prov.dev_device = p.deviceID;
+        std::memcpy(g_pc_prov.dev_uuid, p.pipelineCacheUUID, sizeof g_pc_prov.dev_uuid);
+    }
 #if defined(__APPLE__)
     // MoltenVK compiles under the lock of the VkPipelineCache a pipeline is made with, so with several build threads one slow
     // pipeline holds the others up; without a cache it keeps its own per-pipeline caches, and Metal's own shader cache still holds
@@ -294,6 +313,7 @@ void ensure_cache() {
     // corrupted the driver's heap (nvn_pool_copy.cpp), and with that fixed the cache loads and the game runs; leaving it off
     // costs a Metal compile of every pipeline at start (tens of seconds on a cold cache, seen as a black window).
     g_cache_path = config_get_str("nvn", "pipeline_cache", kDefaultPipelineCache);
+    g_pc_prov.path = g_cache_path;
     std::vector<char> data;
     bool keep_file = false;                                              // a file that may be good but could not be used now: not written this session
     if (!g_cache_path.empty()) {
@@ -311,7 +331,17 @@ void ensure_cache() {
             std::fclose(f);
         }
     }
+    g_pc_prov.file_bytes = data.size();
+    if (data.size() >= sizeof(VkPipelineCacheHeaderVersionOne)) {
+        VkPipelineCacheHeaderVersionOne h{};
+        std::memcpy(&h, data.data(), sizeof h);
+        g_pc_prov.hdr_valid = (h.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE);
+        g_pc_prov.hdr_vendor = h.vendorID;
+        g_pc_prov.hdr_device = h.deviceID;
+        std::memcpy(g_pc_prov.hdr_uuid, h.pipelineCacheUUID, sizeof g_pc_prov.hdr_uuid);
+    }
     if (!data.empty() && !cache_data_matches(data)) {
+        g_pc_prov.status = "mismatch";
         NXLOG_I(kTag, "pipeline cache: %s (%zu bytes) is from another GPU or driver version: started empty, the next write replaces it",
                 g_cache_path.c_str(), data.size());
         data.clear();
@@ -320,15 +350,25 @@ void ensure_cache() {
     ci.initialDataSize = data.size();
     ci.pInitialData = data.empty() ? nullptr : data.data();
     if (const VkResult r = vkCreatePipelineCache(vkdev(), &ci, nullptr, &g_cache); r != VK_SUCCESS) {
+        g_pc_prov.status = "rejected";
         keep_file |= r == VK_ERROR_OUT_OF_HOST_MEMORY || r == VK_ERROR_OUT_OF_DEVICE_MEMORY;
         NXLOG_W(kTag, "pipeline cache: the driver did not take %zu bytes from %s (%d): started empty", data.size(), g_cache_path.c_str(), static_cast<int>(r));
         ci.initialDataSize = 0;
         ci.pInitialData = nullptr;
         vkCreatePipelineCache(vkdev(), &ci, nullptr, &g_cache);
     } else if (!data.empty()) {
+        g_pc_prov.status = "loaded";
+        g_pc_prov.loaded_bytes = data.size();
         g_cache_bytes.store(data.size(), std::memory_order_relaxed);
         if (data.size() >= kCacheBig) g_last_save_ms.store(steady_ms(), std::memory_order_relaxed);   // no write right after the start for a few new ones
-        NXLOG_I(kTag, "pipeline cache loaded: %zu bytes from %s", data.size(), g_cache_path.c_str());
+        NXLOG_I(kTag,
+                "pipeline cache loaded: %zu bytes from %s (hdr %04x:%08x uuid %02x%02x%02x%02x%02x%02x%02x%02x matches GPU %04x:%08x)",
+                data.size(), g_cache_path.c_str(), g_pc_prov.hdr_vendor, g_pc_prov.hdr_device,
+                g_pc_prov.hdr_uuid[0], g_pc_prov.hdr_uuid[1], g_pc_prov.hdr_uuid[2], g_pc_prov.hdr_uuid[3],
+                g_pc_prov.hdr_uuid[4], g_pc_prov.hdr_uuid[5], g_pc_prov.hdr_uuid[6], g_pc_prov.hdr_uuid[7],
+                g_pc_prov.dev_vendor, g_pc_prov.dev_device);
+    } else if (g_pc_prov.status != "mismatch") {
+        g_pc_prov.status = g_cache_path.empty() ? "disabled" : "empty";
     }
     if (keep_file) {
         NXLOG_W(kTag, "pipeline cache: %s could not be used now; it is kept and nothing is saved this session", g_cache_path.c_str());
@@ -517,6 +557,7 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
         const std::string v = config_get_str("nvn", "ballot_fix", "auto");
         const uint32_t vendor = device().properties().vendorID;
         const bool on = v == "on" || v == "true" || v == "1" || ((v == "auto" || v.empty()) && vendor == 0x10de);
+        g_prov_ballot_fix.store(on ? 1 : 0, std::memory_order_relaxed);
         NXLOG_I(kTag, "ballot_fix = %s (%s, vendor 0x%04x): warp-aggregated counters %s", v.c_str(), on ? "on" : "off", vendor,
                 on ? "made per lane" : "left as translated");
         return on;
@@ -542,6 +583,7 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
         const std::string v = config_get_str("nvn", "frag_quad_warp", "auto");
         const uint32_t stages = device().limits_ext().subgroup_stages;
         const bool on = v == "on" || v == "true" || v == "1" || ((v == "auto" || v.empty()) && !(stages & VK_SHADER_STAGE_FRAGMENT_BIT));
+        g_prov_quad_warp.store(on ? 1 : 0, std::memory_order_relaxed);
         NXLOG_I(kTag, "frag_quad_warp = %s (%s, subgroup operations in stages 0x%x): fragment warps %s", v.c_str(), on ? "on" : "off", stages,
                 on ? "read from the pixel quad" : "left as translated");
         return on;
@@ -568,6 +610,7 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
         const std::string v = config_get_str("nvn", "subgroup_emulate32", "auto");
         const uint32_t vendor = device().properties().vendorID;
         const bool on = v == "on" || v == "true" || v == "1" || ((v == "auto" || v.empty()) && (vendor == 0x5143 || vendor == 0x13b5));
+        g_prov_sg32.store(on ? 1 : 0, std::memory_order_relaxed);
         NXLOG_I(kTag, "subgroup_emulate32 = %s (%s, vendor 0x%04x, subgroups %u wide)", v.c_str(), on ? "on" : "off", vendor,
                 device().limits_ext().subgroup_size);
         return on;
@@ -595,6 +638,7 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
         const std::string v = config_get_str("nvn", "loop_guard", "auto");
         const uint32_t vendor = device().properties().vendorID;
         const int m = v == "off" || v == "false" || v == "0" ? 0 : v == "table" ? 1 : v == "cap" ? 2 : vendor == 0x10de || host_is_linux() ? 1 : 2;
+        g_prov_loop_guard.store(m, std::memory_order_relaxed);
         NXLOG_I(kTag, "loop_guard = %s (%s, vendor 0x%04x%s)", v.c_str(), m == 0 ? "off" : m == 1 ? "table size, at most 16384" : "cap 16384",
                 vendor, host_is_linux() ? ", Linux" : "");
         return m;
@@ -1708,6 +1752,38 @@ const void* subgroup32_info(VkShaderStageFlagBits stage, uint64_t compute_invoca
         return nullptr;
     }
     return &k32;
+}
+
+std::string pipeline_provenance_summary() {
+    std::unique_lock<std::mutex> lk(g_cache_mu, std::try_to_lock);
+    if (!lk.owns_lock()) return "nvn pipeline cache provenance: (busy)\n";
+    const gfx::DeviceLimitsExt& l = active() ? device().limits_ext() : gfx::DeviceLimitsExt{};
+    const std::string salt = config_get_str("nvn", "spirv_salt", "");
+    char b[512];
+    std::snprintf(b, sizeof b,
+                  "nvn pipeline cache: status=%s path=\"%s\" file=%zuB loaded=%zuB hdr_ok=%d hdr=%04x:%08x(%02x%02x%02x%02x%02x%02x%02x%02x) "
+                  "gpu=%04x:%08x(%02x%02x%02x%02x%02x%02x%02x%02x); "
+                  "rewrites(sg32=%d loop_guard=%d ballot_fix=%d quad_warp=%d salt=\"%s\" subgroup=%u[%u..%u] req_stages=0x%x); "
+                  "pipes(created=%llu hits=%llu aw_built=%llu aw_fail=%llu cs_pre=%llu cs_bg=%llu cs_disp=%llu)\n",
+                  g_pc_prov.status.c_str(), g_pc_prov.path.c_str(), g_pc_prov.file_bytes, g_pc_prov.loaded_bytes,
+                  g_pc_prov.hdr_valid ? 1 : 0, g_pc_prov.hdr_vendor, g_pc_prov.hdr_device,
+                  g_pc_prov.hdr_uuid[0], g_pc_prov.hdr_uuid[1], g_pc_prov.hdr_uuid[2], g_pc_prov.hdr_uuid[3],
+                  g_pc_prov.hdr_uuid[4], g_pc_prov.hdr_uuid[5], g_pc_prov.hdr_uuid[6], g_pc_prov.hdr_uuid[7],
+                  g_pc_prov.dev_vendor, g_pc_prov.dev_device,
+                  g_pc_prov.dev_uuid[0], g_pc_prov.dev_uuid[1], g_pc_prov.dev_uuid[2], g_pc_prov.dev_uuid[3],
+                  g_pc_prov.dev_uuid[4], g_pc_prov.dev_uuid[5], g_pc_prov.dev_uuid[6], g_pc_prov.dev_uuid[7],
+                  g_prov_sg32.load(std::memory_order_relaxed), g_prov_loop_guard.load(std::memory_order_relaxed),
+                  g_prov_ballot_fix.load(std::memory_order_relaxed), g_prov_quad_warp.load(std::memory_order_relaxed),
+                  salt.c_str(), l.subgroup_size, l.min_subgroup_size, l.max_subgroup_size,
+                  static_cast<unsigned>(l.required_subgroup_stages),
+                  static_cast<unsigned long long>(active() ? counters().pipelines_created.load(std::memory_order_relaxed) : 0),
+                  static_cast<unsigned long long>(active() ? counters().pipeline_cache_hits.load(std::memory_order_relaxed) : 0),
+                  static_cast<unsigned long long>(g_aw_built.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_aw_failed.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_cs_prewarmed.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_cs_background.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_cs_at_dispatch.load(std::memory_order_relaxed)));
+    return b;
 }
 
 }  // namespace nxrt::nvn::be::gpu

@@ -14,6 +14,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <vector>
 
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
@@ -101,8 +102,9 @@ namespace {
 constexpr uint64_t kFillLogMin = 64ull << 20;                         // smaller pools (uniform rings and the like) are not logged
 constexpr int kFillSteps[] = {50, 75, 90, 95, 99};
 
-constexpr size_t kRecentPlaced = 16;
+constexpr size_t kRecentPlaced = 32;
 constexpr size_t kRecentFailed = 8;
+constexpr size_t kRecentFinalized = 16;
 
 struct RecentPlacement {
     const void* pool_base = nullptr;
@@ -123,8 +125,18 @@ struct RecentFailure {
     uint64_t size = 0;
     uint32_t tid = 0;
     int w = 0, h = 0, format = 0;
-    char api[28] = {};
+    char api[32] = {};
     char why[56] = {};
+};
+
+struct RecentFinalize {
+    const void* pool_base = nullptr;
+    uint64_t pool_size = 0;
+    uint64_t offset = 0;
+    uint64_t size = 0;
+    uint32_t tid = 0;
+    uint32_t tex_id = 0;
+    int w = 0, h = 0, format = 0;
 };
 
 std::mutex g_recent_mu;
@@ -132,16 +144,247 @@ std::array<RecentPlacement, kRecentPlaced> g_recent_placed{};
 uint64_t g_recent_placed_seq = 0;
 std::array<RecentFailure, kRecentFailed> g_recent_failed{};
 uint64_t g_recent_failed_seq = 0;
+std::array<RecentFinalize, kRecentFinalized> g_recent_finalized{};
+uint64_t g_recent_finalized_seq = 0;
 std::atomic<uint64_t> g_nvn_fail_total{0};
 std::atomic<int64_t> g_tex_pool_slots{0};
 std::atomic<int64_t> g_tex_pool_handles{0};
+
+constexpr size_t kRecentTexCreates = 64;
+constexpr size_t kFormatCensusMax = 192;
+constexpr size_t kDevInfoMax = 128;
+
+struct TexCreateEntry {
+    uint64_t seq = 0;
+    uint32_t tid = 0;
+    uint32_t tex_id = 0;
+    int target = 0, w = 0, h = 0, d = 0, samples = 0, format = 0;
+    uint32_t levels = 0, layers = 0, flags = 0;
+    uint64_t storage_size = 0, align = 0, pool_size = 0;
+    int64_t offset = 0;
+    uint32_t pool_flags = 0;
+    const void* pool_base = nullptr;
+    uint8_t packaged[4] = {};
+    bool has_packaged = false, ok = false, replaced = false, is_virtual = false;
+    char op[12] = {};
+    char fmt_name[28] = {};
+    char why[44] = {};
+};
+
+struct FormatCensusRow {
+    uint64_t created = 0;
+    int64_t live = 0;
+    uint64_t failed = 0;
+    uint64_t query_zero = 0;
+    uint64_t total_bytes = 0;
+    int max_w = 0, max_h = 0;
+    uint32_t max_lv = 0, max_ly = 0;
+    uint32_t targets_mask = 0;
+    uint32_t flags_mask = 0;
+    char name[28] = {};
+};
+
+std::mutex g_tex_diag_mu;
+std::array<TexCreateEntry, kRecentTexCreates> g_tex_creates{};
+uint64_t g_tex_create_seq = 0;
+uint64_t g_tex_init_ok_total = 0, g_tex_init_fail_total = 0, g_tex_query_zero_total = 0;
+std::array<FormatCensusRow, kFormatCensusMax> g_fmt_census{};
+std::map<int, FormatCensusRow> g_fmt_census_extra;
+
+struct DevInfoSlot {
+    std::atomic<uint64_t> calls{0};
+    std::atomic<int> value{0};
+};
+std::array<DevInfoSlot, kDevInfoMax> g_devinfo_slots{};
+std::mutex g_devinfo_extra_mu;
+std::map<int, std::pair<int, uint64_t>> g_devinfo_extra;
 
 void copy_cstr(char* dst, size_t cap, const char* src) {
     if (!cap) return;
     if (!src) { dst[0] = 0; return; }
     std::snprintf(dst, cap, "%s", src);
 }
+
+FormatCensusRow& census_row_locked(int format, const char* fmt_name) {
+    FormatCensusRow& row = (format >= 0 && static_cast<size_t>(format) < kFormatCensusMax)
+                               ? g_fmt_census[static_cast<size_t>(format)]
+                               : g_fmt_census_extra[format];
+    if (!row.name[0] && fmt_name && fmt_name[0]) copy_cstr(row.name, sizeof row.name, fmt_name);
+    return row;
+}
 }  // namespace
+
+void tex_note_create(const char* op, bool ok, const char* why, uint32_t tex_id, const TextureBuilderInfo& b, const char* fmt_name,
+                     uint32_t levels, uint32_t layers, uint64_t storage_size, uint64_t align, const MemoryPool* pool, bool replaced) {
+    std::lock_guard<std::mutex> lk(g_tex_diag_mu);
+    const uint64_t seq = ++g_tex_create_seq;
+    TexCreateEntry& e = g_tex_creates[static_cast<size_t>((seq - 1) % kRecentTexCreates)];
+    e = TexCreateEntry{};
+    e.seq = seq;
+    e.tid = static_cast<uint32_t>(GetCurrentThreadId());
+    e.tex_id = tex_id;
+    e.target = b.target;
+    e.w = b.width;
+    e.h = b.height;
+    e.d = b.depth;
+    e.samples = b.samples;
+    e.format = b.format;
+    e.levels = levels;
+    e.layers = layers;
+    e.flags = static_cast<uint32_t>(b.flags);
+    e.storage_size = storage_size;
+    e.align = align;
+    e.offset = static_cast<int64_t>(b.offset);
+    if (pool) {
+        e.pool_base = pool->base;
+        e.pool_size = pool->size;
+        e.pool_flags = static_cast<uint32_t>(pool->flags);
+        e.is_virtual = pool->is_virtual;
+    }
+    e.has_packaged = b.has_packaged_layout;
+    for (int i = 0; i < 4; ++i) e.packaged[i] = b.packaged_layout[i];
+    e.ok = ok;
+    e.replaced = replaced;
+    copy_cstr(e.op, sizeof e.op, op ? op : "init");
+    copy_cstr(e.fmt_name, sizeof e.fmt_name, fmt_name ? fmt_name : "?");
+    copy_cstr(e.why, sizeof e.why, why ? why : "");
+
+    const bool is_query = op && op[0] == 'g';
+    FormatCensusRow& row = census_row_locked(b.format, fmt_name);
+    if (b.target >= 0 && b.target < 32) row.targets_mask |= (1u << static_cast<uint32_t>(b.target));
+    row.flags_mask |= static_cast<uint32_t>(b.flags);
+    if (b.width > row.max_w) row.max_w = b.width;
+    if (b.height > row.max_h) row.max_h = b.height;
+    if (levels > row.max_lv) row.max_lv = levels;
+    if (layers > row.max_ly) row.max_ly = layers;
+    if (is_query) {
+        row.query_zero++;
+        g_tex_query_zero_total++;
+    } else if (ok) {
+        row.created++;
+        if (!replaced) row.live++;
+        row.total_bytes += storage_size;
+        g_tex_init_ok_total++;
+    } else {
+        row.failed++;
+        g_tex_init_fail_total++;
+    }
+}
+
+void tex_note_finalize(int format) {
+    std::lock_guard<std::mutex> lk(g_tex_diag_mu);
+    if (format >= 0 && static_cast<size_t>(format) < kFormatCensusMax) {
+        auto& row = g_fmt_census[static_cast<size_t>(format)];
+        if (row.live > 0) row.live--;
+    } else {
+        auto it = g_fmt_census_extra.find(format);
+        if (it != g_fmt_census_extra.end() && it->second.live > 0) it->second.live--;
+    }
+}
+
+void device_info_note(int info, int value) {
+    if (info >= 0 && static_cast<size_t>(info) < kDevInfoMax) {
+        DevInfoSlot& s = g_devinfo_slots[static_cast<size_t>(info)];
+        s.value.store(value, std::memory_order_relaxed);
+        s.calls.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_devinfo_extra_mu);
+    auto& e = g_devinfo_extra[info];
+    e.first = value;
+    e.second++;
+}
+
+std::string texture_diag_summary() {
+    std::string out;
+    std::unique_lock<std::mutex> lk(g_tex_diag_mu, std::try_to_lock);
+    if (!lk.owns_lock()) return "nvn texture diag: (busy)\n";
+    char b[384];
+    std::snprintf(b, sizeof b,
+                  "nvn texture census: init_ok=%llu init_fail=%llu builder_zero=%llu (seq=%llu)\n",
+                  static_cast<unsigned long long>(g_tex_init_ok_total),
+                  static_cast<unsigned long long>(g_tex_init_fail_total),
+                  static_cast<unsigned long long>(g_tex_query_zero_total),
+                  static_cast<unsigned long long>(g_tex_create_seq));
+    out += b;
+    struct RowRef { int fmt; const FormatCensusRow* row; };
+    std::vector<RowRef> rows;
+    for (size_t i = 0; i < kFormatCensusMax; ++i) {
+        const auto& r = g_fmt_census[i];
+        if (r.created || r.failed || r.query_zero) rows.push_back({static_cast<int>(i), &r});
+    }
+    for (const auto& [fmt, r] : g_fmt_census_extra) {
+        if (r.created || r.failed || r.query_zero) rows.push_back({fmt, &r});
+    }
+    std::sort(rows.begin(), rows.end(), [](const RowRef& a, const RowRef& b) {
+        if (a.row->failed != b.row->failed) return a.row->failed > b.row->failed;
+        if (a.row->query_zero != b.row->query_zero) return a.row->query_zero > b.row->query_zero;
+        return a.row->created > b.row->created;
+    });
+    for (size_t i = 0; i < rows.size() && i < 48; ++i) {
+        const FormatCensusRow& r = *rows[i].row;
+        std::snprintf(b, sizeof b,
+                      "  fmt %d (%s): ok=%llu live=%lld fail=%llu q0=%llu bytes=%.1f MiB max=%dx%d lv=%u ly=%u tgt=0x%x flg=0x%x\n",
+                      rows[i].fmt, r.name[0] ? r.name : "?",
+                      static_cast<unsigned long long>(r.created), static_cast<long long>(r.live),
+                      static_cast<unsigned long long>(r.failed), static_cast<unsigned long long>(r.query_zero),
+                      static_cast<double>(r.total_bytes) / (1 << 20), r.max_w, r.max_h, r.max_lv, r.max_ly,
+                      r.targets_mask, r.flags_mask);
+        out += b;
+    }
+    if (g_tex_create_seq) {
+        const uint64_t count = std::min<uint64_t>(g_tex_create_seq, kRecentTexCreates);
+        const uint64_t start = g_tex_create_seq - count;
+        std::snprintf(b, sizeof b, "nvn last %llu texture creates/builder-zeros (oldest to newest):\n",
+                      static_cast<unsigned long long>(count));
+        out += b;
+        for (uint64_t i = start; i < g_tex_create_seq; ++i) {
+            const TexCreateEntry& e = g_tex_creates[static_cast<size_t>(i % kRecentTexCreates)];
+            char pkg[24] = "no";
+            if (e.has_packaged) std::snprintf(pkg, sizeof pkg, "%02x%02x%02x%02x", e.packaged[0], e.packaged[1], e.packaged[2], e.packaged[3]);
+            std::snprintf(b, sizeof b,
+                          "  #%llu [tid %u] %s %s%s id=%u tgt=%d %dx%dx%d lv=%u ly=%u smp=%d fmt=%d(%s) flg=0x%x pkg=%s sz=0x%llx aln=0x%llx pool=%p(%lluM,0x%x%s) +0x%llx%s%s\n",
+                          static_cast<unsigned long long>(e.seq), e.tid, e.op, e.ok ? "ok" : "FAIL",
+                          e.replaced ? "(repl)" : "", e.tex_id, e.target, e.w, e.h, e.d, e.levels, e.layers, e.samples,
+                          e.format, e.fmt_name, e.flags, pkg,
+                          static_cast<unsigned long long>(e.storage_size), static_cast<unsigned long long>(e.align),
+                          e.pool_base, static_cast<unsigned long long>(e.pool_size >> 20), e.pool_flags,
+                          e.is_virtual ? ",virt" : "", static_cast<unsigned long long>(e.offset),
+                          e.why[0] ? " why=" : "", e.why);
+            out += b;
+        }
+    }
+    return out;
+}
+
+std::string device_info_summary() {
+    std::string out = "nvn device_info answers queried (enum=val[calls]):\n";
+    std::string line = " ";
+    size_t n = 0;
+    auto push = [&](int info, int val, uint64_t calls) {
+        char tok[48];
+        std::snprintf(tok, sizeof tok, " 0x%02x=%d(%llu)", info, val, static_cast<unsigned long long>(calls));
+        if (line.size() + std::strlen(tok) > 140) {
+            out += line + "\n";
+            line = " ";
+        }
+        line += tok;
+        ++n;
+    };
+    for (size_t i = 0; i < kDevInfoMax; ++i) {
+        const uint64_t c = g_devinfo_slots[i].calls.load(std::memory_order_relaxed);
+        if (c) push(static_cast<int>(i), g_devinfo_slots[i].value.load(std::memory_order_relaxed), c);
+    }
+    {
+        std::unique_lock<std::mutex> lk(g_devinfo_extra_mu, std::try_to_lock);
+        if (lk.owns_lock()) {
+            for (const auto& [k, v] : g_devinfo_extra) push(k, v.first, v.second);
+        }
+    }
+    if (line.size() > 1) out += line + "\n";
+    if (!n) out += "  (none)\n";
+    return out;
+}
 
 void texture_pool_slots_add(int64_t delta) { g_tex_pool_slots.fetch_add(delta, std::memory_order_relaxed); }
 void texture_pool_handles_add(int64_t delta) { g_tex_pool_handles.fetch_add(delta, std::memory_order_relaxed); }
@@ -161,6 +404,21 @@ void pool_note_failure(const char* api, const char* why, const void* pool_base, 
     e.format = format;
     copy_cstr(e.api, sizeof e.api, api);
     copy_cstr(e.why, sizeof e.why, why);
+}
+
+void pool_note_finalize(const void* pool_base, uint64_t pool_size, uint64_t offset, uint64_t size,
+                        uint32_t tex_id, int w, int h, int format) {
+    std::lock_guard<std::mutex> lk(g_recent_mu);
+    RecentFinalize& e = g_recent_finalized[static_cast<size_t>(g_recent_finalized_seq++ % kRecentFinalized)];
+    e.pool_base = pool_base;
+    e.pool_size = pool_size;
+    e.offset = offset;
+    e.size = size;
+    e.tid = static_cast<uint32_t>(GetCurrentThreadId());
+    e.tex_id = tex_id;
+    e.w = w;
+    e.h = h;
+    e.format = format;
 }
 
 void pool_note_placement(MemoryPool* p, uint64_t offset, uint64_t size, const char* kind, int w, int h, int format,
@@ -249,6 +507,20 @@ std::string recent_allocs_summary() {
                               e.pool_base, static_cast<unsigned long long>(e.pool_size >> 20), e.pool_flags,
                               static_cast<unsigned long long>(e.offset));
             }
+            out += b;
+        }
+    }
+    if (g_recent_finalized_seq) {
+        out += "nvn recent texture finalizes (oldest to newest):\n";
+        const uint64_t count = std::min<uint64_t>(g_recent_finalized_seq, kRecentFinalized);
+        const uint64_t start = g_recent_finalized_seq - count;
+        for (uint64_t i = start; i < g_recent_finalized_seq; ++i) {
+            const RecentFinalize& e = g_recent_finalized[static_cast<size_t>(i % kRecentFinalized)];
+            std::snprintf(b, sizeof b,
+                          "  [tid %u] tex#%u %dx%d fmt=%d size=0x%llx pool=%p(%lluM) +0x%llx\n",
+                          e.tid, e.tex_id, e.w, e.h, e.format, static_cast<unsigned long long>(e.size),
+                          e.pool_base, static_cast<unsigned long long>(e.pool_size >> 20),
+                          static_cast<unsigned long long>(e.offset));
             out += b;
         }
     }

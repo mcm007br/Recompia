@@ -86,5 +86,10 @@ std::string backend_unsupported_report();
 std::string pool_fill();
 // Recent NVN placements, any failed NVN resource initialisations, and texture-pool occupancy, for failure logs. Never blocks.
 std::string recent_allocs_report();
+// Detailed NVN texture format census, last 64 texture creates/builder-zero queries, NVN device-info answers, command-memory callback
+// state, and shader/pipeline cache provenance, for failure logs. Never blocks.
+std::string backend_diag_report();
+// Command-buffer memory callback totals and recent callback/fallback events, for failure logs. Never blocks.
+std::string cmdmem_report();
 
 }  // namespace nxrt::nvn

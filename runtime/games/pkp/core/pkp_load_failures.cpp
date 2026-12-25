@@ -16,6 +16,7 @@
 #endif
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -161,6 +162,63 @@ void log_load_context(const ::Ctx* c) {
     for (const auto& p : kProbes) probe_reg_ptr(p.name, c->x[p.idx], p.always);
 }
 
+void probe_gt1g_blob(const char* label, uint64_t addr) {
+    uint8_t hdr[64]{};
+    if (!addr || !guest::read(addr, hdr, sizeof hdr)) return;
+    const bool gt1g = (std::memcmp(hdr, "GT1G", 4) == 0 || std::memcmp(hdr, "G1TG", 4) == 0);
+    if (!gt1g) return;
+    uint32_t w[16]{};
+    std::memcpy(w, hdr, sizeof w);
+    NXLOG_W(kTag,
+            "resource loading:   %s=0x%llx GT1G header: magic=%08x ver=%08x fsize=0x%x tbl_ofs=0x%x tex_cnt=%u plat=0x%x extra=0x%x w7=0x%x",
+            label, static_cast<unsigned long long>(addr), w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+    // Dump the first up to 4 sub-texture table offsets & sub-headers (if table offset is sane inside fsize).
+    if (w[3] >= 0x1c && w[3] < 0x10000 && w[4] > 0 && w[4] <= 1024) {
+        const uint32_t show = std::min<uint32_t>(w[4], 4);
+        for (uint32_t i = 0; i < show; ++i) {
+            uint32_t rel = 0;
+            if (!guest::read(addr + w[3] + uint64_t{i} * 4, rel)) break;
+            uint32_t sh[4]{};
+            if (rel < 0x10000000u && guest::read(addr + w[3] + rel, sh, sizeof sh)) {
+                const uint8_t mip_sys = static_cast<uint8_t>(sh[0] & 0xffu);
+                const uint8_t fmt = static_cast<uint8_t>((sh[0] >> 8) & 0xffu);
+                const uint8_t dim = static_cast<uint8_t>((sh[0] >> 16) & 0xffu);
+                const uint8_t ex = static_cast<uint8_t>((sh[0] >> 24) & 0xffu);
+                NXLOG_W(kTag,
+                        "resource loading:     GT1G tex[%u] @+0x%x: hdr=%08x %08x %08x %08x (mips=%u sys=%u g1t_fmt=0x%02x dx=%u dy=%u ex=0x%02x)",
+                        i, rel, sh[0], sh[1], sh[2], sh[3], static_cast<unsigned>(mip_sys >> 4), static_cast<unsigned>(mip_sys & 0xfu),
+                        static_cast<unsigned>(fmt), static_cast<unsigned>(1u << (dim & 0xfu)), static_cast<unsigned>(1u << (dim >> 4)),
+                        static_cast<unsigned>(ex));
+            }
+        }
+    }
+}
+
+void probe_resource_record(uint64_t record) {
+    uint64_t q[16]{};
+    if (!record || !guest::read(record, q, sizeof q)) return;
+    for (int i = 0; i < 16; i += 4) {
+        NXLOG_W(kTag, "resource loading:   record+0x%02x: %016llx %016llx %016llx %016llx",
+                i * 8, static_cast<unsigned long long>(q[i]), static_cast<unsigned long long>(q[i + 1]),
+                static_cast<unsigned long long>(q[i + 2]), static_cast<unsigned long long>(q[i + 3]));
+    }
+    for (int i = 0; i < 16; ++i) {
+        if (q[i] < 0x100000000ull || q[i] > 0x7fffffffffffll) continue;
+        char lbl[32];
+        std::snprintf(lbl, sizeof lbl, "record[+0x%02x]", i * 8);
+        probe_gt1g_blob(lbl, q[i]);
+        // Also check one level deeper (+0x00..+0x28) for data buffer pointer inside a wrapper object.
+        uint64_t sub[6]{};
+        if (guest::read(q[i], sub, sizeof sub)) {
+            for (int j = 0; j < 6; ++j) {
+                if (sub[j] < 0x100000000ull || sub[j] > 0x7fffffffffffll) continue;
+                std::snprintf(lbl, sizeof lbl, "record[+0x%02x][+0x%02x]", i * 8, j * 8);
+                probe_gt1g_blob(lbl, sub[j]);
+            }
+        }
+    }
+}
+
 // Whether this failure gets a line. The first one also says what it means, how full the graphics pools are, and how much CPU heap is left.
 bool count_failure(::Ctx* c) {
     const uint32_t n = g_failures.fetch_add(1, std::memory_order_relaxed);
@@ -178,6 +236,7 @@ bool count_failure(::Ctx* c) {
                 static_cast<unsigned long long>(mem::heap_charged() / kMiB));
         log_multiline(nvn::recent_allocs_report());
         log_multiline(services::romfs_recent_reads());
+        log_multiline(nvn::backend_diag_report());
     }
     return n < kMaxLines;
 }
@@ -190,6 +249,10 @@ int hook_create_failed(::Ctx* c, uint64_t, void*) {
     guest::read(record + kRecordType, type);
     NXLOG_W(kTag, "resource loading: failed to create \"%s\" (type 0x%08x, record flags 0x%08x, manager state before it 0x%08x)",
             name_of(c, record, manager).c_str(), type, flags, state_of(manager));
+    if (g_ctx_dumps.fetch_add(1, std::memory_order_relaxed) < 4) {
+        log_load_context(c);
+        probe_resource_record(record);
+    }
     return 0;
 }
 

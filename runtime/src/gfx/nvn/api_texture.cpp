@@ -199,12 +199,23 @@ void read_texels(const Target& r, const NVNcopyRegion& g, uint8_t* dst, int64_t 
 
 // ---- entry points ---------------------------------------------------------------------------------------------------------
 NVNboolean nvnTextureInitialize(NVNtexture* texture, const NVNtextureBuilder* builder) {
-    if (!texture || !builder) return 0;
+    if (!texture || !builder) {
+        const TextureBuilderInfo info = builder ? decode(builder) : TextureBuilderInfo{};
+        const FormatInfo* fi = format_info(info.format);
+        be::tex_note_create("init", false, !texture ? "null texture" : "null builder", 0, info, fi ? fi->name : "?",
+                            0, 0, 0, 0, nullptr, false);
+        be::pool_note_failure("nvnTextureInitialize", !texture ? "null texture" : "null builder", nullptr, 0, 0, 0,
+                              info.width, info.height, info.format);
+        return 0;
+    }
     const TextureBuilderInfo info = decode(builder);
     const TexLayout L = be::compute_texture_layout(info);
+    const char* fmt_name = L.fmt ? L.fmt->name : (format_info(info.format) ? format_info(info.format)->name : "?");
     MemoryPool* pool = be::host_of<MemoryPool>(info.pool);
     static std::atomic<int> s_fail_logs{0};
     auto fail = [&](const char* why) -> NVNboolean {
+        be::tex_note_create("init", false, why, 0, info, fmt_name, L.valid ? L.levels : 0, L.valid ? L.layers : 0,
+                            L.valid ? L.storage_size : 0, L.valid ? L.alignment : 0, pool, false);
         be::pool_note_failure("nvnTextureInitialize", why, pool ? pool->base : nullptr, pool ? pool->size : 0,
                               info.offset >= 0 ? static_cast<uint64_t>(info.offset) : 0, L.valid ? L.storage_size : 0,
                               info.width, info.height, info.format);
@@ -254,6 +265,7 @@ NVNboolean nvnTextureInitialize(NVNtexture* texture, const NVNtextureBuilder* bu
     }
     be::bind_guest(texture, t);                              // the guest object takes the one reference of t
     if (!was_live) g_textures.add(1);
+    be::tex_note_create("init", true, "", t->id, info, fmt_name, L.levels, L.layers, L.storage_size, L.alignment, pool, was_live);
     be::texture_registry_add(t);
     be::texture_registry_add_virtual(t);
     be::tev(t, "init", static_cast<uint64_t>(info.offset), t->storage_size);
@@ -266,7 +278,13 @@ NVNboolean nvnTextureInitialize(NVNtexture* texture, const NVNtextureBuilder* bu
 void nvnTextureFinalize(NVNtexture* texture) {
     Texture* t = tex_of(texture);
     if (!t) return;
+    const MemoryPool* mp = be::host_of<MemoryPool>(t->b.pool);
+    be::pool_note_finalize(mp ? static_cast<const void*>(mp->base) : static_cast<const void*>(t->mem),
+                           mp ? mp->size : 0,
+                           t->b.offset >= 0 ? static_cast<uint64_t>(t->b.offset) : 0,
+                           t->storage_size, t->id, t->b.width, t->b.height, t->b.format);
     be::tev(t, "finalize");
+    be::tex_note_finalize(t->b.format);
     t->destroyed.store(true);
     gpu::release_texture_gpu(t);
     be::texture_registry_remove(t);
@@ -503,15 +521,45 @@ uint64_t nvnTextureGetDebugID(const NVNtexture* texture) {
 
 // ---- builder queries that need the layout (the rest of the builder is in api_texture_builder.cpp) -----------------------
 size_t nvnTextureBuilderGetStorageSize(const NVNtextureBuilder* builder) {
-    if (!builder) return 0;
-    const TexLayout L = be::compute_texture_layout(decode(builder));
-    return L.valid ? static_cast<size_t>(L.storage_size) : 0;
+    if (!builder) {
+        be::tex_note_create("get_size0", false, "null builder", 0, TextureBuilderInfo{}, "?", 0, 0, 0, 0, nullptr, false);
+        return 0;
+    }
+    const TextureBuilderInfo info = decode(builder);
+    const TexLayout L = be::compute_texture_layout(info);
+    if (!L.valid || L.storage_size == 0) {
+        const FormatInfo* fi = format_info(info.format);
+        be::tex_note_create("get_size0", false, !fi ? "unknown format" : "invalid layout", 0, info, fi ? fi->name : "?",
+                            0, 0, 0, 0, be::host_of<MemoryPool>(info.pool), false);
+        static std::atomic<int> s_zero_logs{0};
+        if (s_zero_logs.fetch_add(1, std::memory_order_relaxed) < 16)
+            NXLOG_W("nvn", "nvnTextureBuilderGetStorageSize -> 0 (tgt=%d %dx%dx%d lv=%d smp=%d fmt=%d(%s) flg=0x%x stride=%lld)",
+                    info.target, info.width, info.height, info.depth, info.levels, info.samples, info.format,
+                    fi ? fi->name : "?", static_cast<unsigned>(info.flags), static_cast<long long>(info.stride));
+        return 0;
+    }
+    return static_cast<size_t>(L.storage_size);
 }
 
 size_t nvnTextureBuilderGetStorageAlignment(const NVNtextureBuilder* builder) {
-    if (!builder) return 0;
-    const TexLayout L = be::compute_texture_layout(decode(builder));
-    return L.valid ? static_cast<size_t>(L.alignment) : 0;
+    if (!builder) {
+        be::tex_note_create("get_align0", false, "null builder", 0, TextureBuilderInfo{}, "?", 0, 0, 0, 0, nullptr, false);
+        return 0;
+    }
+    const TextureBuilderInfo info = decode(builder);
+    const TexLayout L = be::compute_texture_layout(info);
+    if (!L.valid || L.alignment == 0) {
+        const FormatInfo* fi = format_info(info.format);
+        be::tex_note_create("get_align0", false, !fi ? "unknown format" : "invalid layout", 0, info, fi ? fi->name : "?",
+                            0, 0, 0, 0, be::host_of<MemoryPool>(info.pool), false);
+        static std::atomic<int> s_zero_logs{0};
+        if (s_zero_logs.fetch_add(1, std::memory_order_relaxed) < 16)
+            NXLOG_W("nvn", "nvnTextureBuilderGetStorageAlignment -> 0 (tgt=%d %dx%dx%d lv=%d smp=%d fmt=%d(%s) flg=0x%x stride=%lld)",
+                    info.target, info.width, info.height, info.depth, info.levels, info.samples, info.format,
+                    fi ? fi->name : "?", static_cast<unsigned>(info.flags), static_cast<long long>(info.stride));
+        return 0;
+    }
+    return static_cast<size_t>(L.alignment);
 }
 
 NVNstorageClass nvnTextureBuilderGetStorageClass(const NVNtextureBuilder* builder) {

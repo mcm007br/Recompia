@@ -235,6 +235,7 @@ struct CommandBuffer : Obj {
     uint64_t seg_start = 0;                          // command_used at the last control entry (the sdk's command segment start)
     bool ctl_group = false, seg_contig = false;      // a control group is open / the next segment continues the last one
     bool cmd_full = false, ctl_full = false;         // ran out and nothing was added: lists go to the overflow ring
+    bool cmd_cb_enabled = true, ctl_cb_enabled = true;   // nvnCommandBufferSet{Command,Control}MemoryCallbackEnabled
     uint64_t cmd_serial = 0, ctl_serial = 0;         // AddCommandMemory / AddControlMemory calls
     uint64_t pend_cmd = 0, pend_ctl = 0;             // bytes charged while the callback is queued (they go in the memory it adds)
     uint64_t rec_start = 0, rec_block_end = 0, rec_serial = 0;   // where the current recording began
