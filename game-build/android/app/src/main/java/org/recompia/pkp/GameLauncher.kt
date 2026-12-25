@@ -100,6 +100,20 @@ object GameLauncher {
         } catch (e: Exception) {
             Log.e(Paths.TAG, "dev shortcut failed", e)
         }
+        // Preserve the built library outside app-private storage: an uninstall (e.g. a signing-key change) wipes
+        // filesDir, but <dataRoot>/build/libpkpgame.so survives and the import above restores it on next launch.
+        try {
+            if (dst.isFile && !src.isFile) {
+                src.parentFile!!.mkdirs()
+                val tmp = File(src.parentFile, "$GAME_TMP")
+                tmp.delete()
+                dst.copyTo(tmp, overwrite = true)
+                tmp.setLastModified(dst.lastModified())
+                if (!tmp.renameTo(src)) tmp.delete() else Log.i(Paths.TAG, "preserved game library copy at $src")
+            }
+        } catch (e: Exception) {
+            Log.e(Paths.TAG, "preserving game library copy failed", e)
+        }
         return dst.takeIf { it.isFile }
     }
 

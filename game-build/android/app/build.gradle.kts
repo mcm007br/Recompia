@@ -27,11 +27,12 @@ if (!file("$sdlJavaDir/org/libsdl/app/SDLActivity.java").isFile) {
 val signingDir: String? = (System.getenv("RECOMPIA_SIGNING_DIR") ?: providers.gradleProperty("recompia.signing.dir").orNull
     ?: localProps.getProperty("recompia.signing.dir"))?.takeIf { it.isNotBlank() }
 val allowDebugSignedRelease = providers.gradleProperty("allowDebugSignedRelease").orNull == "true"
-val signingProps: Properties? = signingDir?.let { d -> file("$d/passwords.txt").takeIf { it.isFile && file("$d/release.jks").isFile }
+val signingStore: java.io.File? = signingDir?.let { d -> listOf(file("$d/release.jks"), file("$d/release.p12")).firstOrNull { it.isFile } }
+val signingProps: Properties? = signingDir?.let { d -> file("$d/passwords.txt").takeIf { it.isFile && signingStore != null }
     ?.let { f -> Properties().apply { f.inputStream().use { load(it) } } } }
 
 // The release version (-Precompia.versionName=x.y.z, tools/android/release/build-apk.sh): the app's version name, and its version
-// code as (major*100 + minor)*10^6 + patch*10^4, the scheme of the 0.16 APKs (0.16.0.2 = 16000300), so each release updates them.
+// code as (major*100 + minor)*10^6 + patch*10^4, the scheme of the 0.16 APKs (0.16.0.2 = 16000400), so each release updates them.
 val releaseVersion: List<Int>? = providers.gradleProperty("recompia.versionName").orNull
     ?.let { Regex("""^(\d+)\.(\d+)\.(\d+)$""").find(it) }?.groupValues?.drop(1)?.map { it.toInt() }
     ?.also { require(it[0] <= 20 && it[1] < 100 && it[2] < 100) { "recompia.versionName $it does not fit the version code (major <= 20, minor and patch < 100)" } }
@@ -45,8 +46,8 @@ android {
         applicationId = "org.recompia.pkp"
         minSdk = 30
         targetSdk = 35
-        versionCode = releaseVersion?.let { (it[0] * 100 + it[1]) * 1_000_000 + it[2] * 10_000 } ?: 16000300   // (major*100 + minor)*10^6 + patch*10^4 + sub*100
-        versionName = releaseVersion?.joinToString(".") ?: "0.16.0.3"
+        versionCode = releaseVersion?.let { (it[0] * 100 + it[1]) * 1_000_000 + it[2] * 10_000 } ?: 16000400   // (major*100 + minor)*10^6 + patch*10^4 + sub*100
+        versionName = releaseVersion?.joinToString(".") ?: "0.16.0.4"
         // Test entry points (fake builder, "Build from exefs only", shader test size): false here so R8 drops them and the
         // resource shrinker drops their strings; true for debug and internalTest.
         buildConfigField("boolean", "TEST_ENTRY_POINTS", "false")
@@ -57,7 +58,8 @@ android {
 
     signingConfigs {
         if (signingProps != null) create("release") {
-            storeFile = file("$signingDir/release.jks")
+            storeFile = signingStore
+            storeType = if (signingStore!!.name.endsWith(".p12")) "pkcs12" else "jks"
             storePassword = signingProps.getProperty("storePassword")
             keyAlias = signingProps.getProperty("keyAlias")
             keyPassword = signingProps.getProperty("keyPassword")
