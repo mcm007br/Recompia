@@ -41,6 +41,7 @@
 #include "core/pkp_job_pool.h"
 #include "core/pkp_audio_dsp.h"
 #include "core/pkp_job_spin.h"
+#include "core/pkp_load_failures.h"
 #include "core/pkp_worker_inputs.h"
 #include "render/pkp_quality.h"
 #include "core/pkp_save_uuid.h"
@@ -125,7 +126,7 @@ constexpr Entry kEntries[] = {
     port(&kMovieTestFeature),
 #endif
     port(&prompt_scale::kPromptScaleFeature), port(&kMenuFeature), port(&kCrossGuideFeature), port(&kLoadingBackdropFeature), port(&kQualityFeature), port(&kJobSpinFeature), port(&kAudioDspFeature), port(&kJobPoolFeature),
-    port(&kWorkerInputsFeature), port(&kEffectTargetsFeature),
+    port(&kWorkerInputsFeature), port(&kEffectTargetsFeature), port(&kLoadFailuresFeature),
     port(&kTaaFeature),
 #if NXRT_TESTTOOLS
     port(&kTaaProbeFeature), port(&kTouchProbeFeature), port(&kWsProbeFeature),   // ws_probe: world-server Gate 0, env NXRT_WS_PROBE

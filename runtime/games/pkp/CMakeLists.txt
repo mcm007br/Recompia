@@ -146,6 +146,7 @@ if(TARGET nxrt_gfx)
         "${_pkp}/core/pkp_audio_dsp_reverb.cpp"
         "${_pkp}/core/pkp_job_spin.cpp"
         "${_pkp}/core/pkp_worker_inputs.cpp"
+        "${_pkp}/core/pkp_load_failures.cpp"
         "${_pkp}/render/pkp_quality.cpp"
         "${_pkp}/render/pkp_taa.cpp"
         "${_pkp}/render/pkp_shoulder_camera.cpp"

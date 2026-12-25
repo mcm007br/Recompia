@@ -12,6 +12,7 @@
 #include "nxrt/ftrace.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
+#include "nxrt/nvn_backend.h"
 #include "nvn_core.h"
 
 namespace nxrt::nvn::be {
@@ -167,3 +168,5 @@ PoolHit pool_lookup(uint64_t gpu_address) {
 }
 
 }  // namespace nxrt::nvn::be
+
+std::string nxrt::nvn::pool_fill() { return be::pool_fill_report(); }

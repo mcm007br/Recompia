@@ -18,8 +18,10 @@
 #include "core/pkp_journal.h"
 #include "core/pkp_journal_watch.h"
 #include "core/pkp_layout.h"
+#include "core/pkp_load_failures.h"
 #include "nxrt/diag.h"
 #include "nxrt/log.h"
+#include "nxrt/nvn_backend.h"
 
 namespace nxrt::games::pkp::journal {
 
@@ -412,15 +414,22 @@ void drop_check(::Ctx* c) {
     } else if (!g_boot_past.load(std::memory_order_relaxed)) {
         const double bt = g_boot_submit_t.load(std::memory_order_relaxed);
         if (bt >= 0.0 && t - bt >= 60.0 && !g_boot_stall_dumped.exchange(true, std::memory_order_relaxed)) {
+            const std::string res = load_failures_report();
+            const std::string pools = nvn::pool_fill();
             const std::string dump = nxrt::diag_thread_dump();
-            NXLOG_W("j.travel", "boot/splash stalled at stage=0 phase=idle for %.1f s (#1478); registered thread dump:", t - bt);
-            size_t pos = 0;
-            while (pos < dump.size()) {
-                size_t eol = dump.find('\n', pos);
-                if (eol == std::string::npos) eol = dump.size();
-                if (eol > pos) NXLOG_W("j.travel", "  %s", dump.substr(pos, eol - pos).c_str());
-                pos = eol + 1;
-            }
+            NXLOG_W("j.travel", "boot/splash stalled at stage=0 phase=idle for %.1f s (#1478); resource/pool state + registered thread dump:", t - bt);
+            auto log_lines = [](const std::string& text) {
+                size_t pos = 0;
+                while (pos < text.size()) {
+                    size_t eol = text.find('\n', pos);
+                    if (eol == std::string::npos) eol = text.size();
+                    if (eol > pos) NXLOG_W("j.travel", "  %s", text.substr(pos, eol - pos).c_str());
+                    pos = eol + 1;
+                }
+            };
+            log_lines(res);
+            log_lines(pools);
+            log_lines(dump);
         }
     }
     d.key = key;

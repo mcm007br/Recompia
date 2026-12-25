@@ -4,6 +4,7 @@
 #include "nxrt/key_state.h"
 #include "nxrt/mod_draw.h"
 #include "nxrt/perf_report.h"
+#include "nxrt/platform_facts.h"
 #include "nxrt/present_timing.h"
 #include "nxrt/screenshot.h"
 #include "nxrt/split.h"
@@ -11,6 +12,7 @@
 #include "nxrt/vi_sinks.h"
 
 #include <atomic>
+#include <cstring>
 
 namespace nxrt::play {
 using namespace detail;
@@ -236,6 +238,28 @@ static void cap_default_size(const DisplaySettings& d, gfx::Device* dev, int* ww
     if (!d.vram_cap) return;
     if (d.render_width > 0 && d.render_height > 0) return;
     if (d.render_scale > 0) return;
+    // Guarded workaround for Mali-G720-Immortalis MC12 (Galaxy Tab S10 Ultra, 2960x1848, Dittobyte/Recompia#1478):
+    // at native 2960x1848 the game's RT pool hits the 4095 MiB cap and SetHeapSize nears the 9 GiB heap section ceiling;
+    // cap default targets to 1920x1200 (1200x1920 portrait) to keep pool & heap headroom comparable to working 1080p Mali-G720 phones.
+    // Overridable via [display] mc12_target_cap = false, [display] vram_cap = 0, or explicit render_width/render_height/render_scale.
+    if (facts::kPhone && dev && config_get_bool("display", "mc12_target_cap", true)) {
+        const VkPhysicalDeviceProperties& props = dev->properties();
+        if (props.vendorID == 0x13b5 && std::strstr(props.deviceName, "Mali-G720-Immortalis MC12") != nullptr) {
+            const int w0 = *ww, h0 = *wh;
+            const int max_w = w0 >= h0 ? 1920 : 1200;
+            const int max_h = w0 >= h0 ? 1200 : 1920;
+            if (w0 > max_w || h0 > max_h) {
+                const double f = std::min(static_cast<double>(max_h) / std::max(h0, 1), static_cast<double>(max_w) / std::max(w0, 1));
+                *ww = std::max(2, static_cast<int>(w0 * f) & ~1);
+                *wh = std::max(2, static_cast<int>(h0 * f) & ~1);
+                NXLOG_I(kTag,
+                        "mc12_target_cap: %s: default render targets capped (%dx%d -> %dx%d; workaround for #1478; "
+                        "[display] mc12_target_cap = false or [display] vram_cap = 0 turns it off)",
+                        props.deviceName, w0, h0, *ww, *wh);
+            }
+            return;
+        }
+    }
     const uint64_t vram = video_memory_bytes(dev);
     if (!is_small(vram)) return;
     const int w0 = *ww, h0 = *wh;

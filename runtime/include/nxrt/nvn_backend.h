@@ -82,5 +82,7 @@ struct BackendStats {
 BackendStats backend_stats();
 // Operations that were skipped because they are not implemented, with how often (for the log and docs/S4d.md).
 std::string backend_unsupported_report();
+// How full the game's memory pools are: one line per live pool of 1 MiB and up, for logs. Never blocks.
+std::string pool_fill();
 
 }  // namespace nxrt::nvn

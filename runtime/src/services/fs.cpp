@@ -238,14 +238,20 @@ struct OpenCount {
 std::shared_ptr<Service> make_file(std::shared_ptr<fs::VFile> f, const std::string& path, std::shared_ptr<fs::Volume> keep = nullptr) {
     auto open = std::make_shared<OpenCount>(g_open_files);
     return make_iface("nn::fssrv::sf::IFile", [f, path, open, keep](Service& s) {
-        s.add_cmd(0, "Read", [f, open](Request& req, Response& rsp) -> uint32_t {
+        s.add_cmd(0, "Read", [f, path, open](Request& req, Response& rsp) -> uint32_t {
             const int64_t off = req.arg<int64_t>(8);
             const uint64_t size = req.arg<uint64_t>(16);
             const ipc::Buffer out = req.out_buf(0);
             if (!out.addr && size) return fs::rc::kInvalidArgument;
             uint64_t got = 0;
             const uint32_t r = f->read(off, reinterpret_cast<void*>(static_cast<uintptr_t>(out.addr)), std::min(size, out.size), &got);
-            if (r) return r;
+            if (r) {
+                static std::atomic<uint32_t> file_read_errs{0};
+                if (file_read_errs.fetch_add(1, std::memory_order_relaxed) < 16)
+                    NXLOG_W("fs", "IFile::Read '%s' off=%lld size=%llu failed -> 0x%x", path.c_str(), static_cast<long long>(off),
+                            static_cast<unsigned long long>(size), r);
+                return r;
+            }
             g_bytes_read.add(static_cast<int64_t>(got));
             rsp.push<uint64_t>(got);
             return 0;
@@ -545,12 +551,31 @@ std::shared_ptr<Service> make_storage_rom(std::shared_ptr<fs::RomfsImage> img) {
         s.add_cmd(0, "Read", [img](Request& req, Response&) -> uint32_t {
             const int64_t off = req.arg<int64_t>(0);
             const int64_t size = req.arg<int64_t>(8);
-            if (off < 0 || size < 0) return fs::rc::kOutOfRange;
+            auto log_err = [img](int64_t o, int64_t sz, const char* why, uint32_t rc) {
+                static std::atomic<uint32_t> storage_read_errs{0};
+                if (storage_read_errs.fetch_add(1, std::memory_order_relaxed) < 16)
+                    NXLOG_W("fs", "IStorage::Read off=%lld size=%lld img_size=%llu failed (%s) -> 0x%x", static_cast<long long>(o),
+                            static_cast<long long>(sz), static_cast<unsigned long long>(img->size()), why, rc);
+            };
+            if (off < 0 || size < 0) {
+                log_err(off, size, "negative", fs::rc::kOutOfRange);
+                return fs::rc::kOutOfRange;
+            }
             if (size == 0) return 0;
             const ipc::Buffer out = req.out_buf(0);
-            if (!out.addr || out.size < static_cast<uint64_t>(size)) return fs::rc::kInvalidArgument;
-            if (static_cast<uint64_t>(off) + static_cast<uint64_t>(size) > img->size()) return fs::rc::kOutOfRange;
-            return img->read(static_cast<uint64_t>(off), reinterpret_cast<void*>(static_cast<uintptr_t>(out.addr)), static_cast<uint64_t>(size)) ? 0 : fs::rc::kGenericFailure;
+            if (!out.addr || out.size < static_cast<uint64_t>(size)) {
+                log_err(off, size, "bad buffer", fs::rc::kInvalidArgument);
+                return fs::rc::kInvalidArgument;
+            }
+            if (static_cast<uint64_t>(off) + static_cast<uint64_t>(size) > img->size()) {
+                log_err(off, size, "out of range", fs::rc::kOutOfRange);
+                return fs::rc::kOutOfRange;
+            }
+            if (!img->read(static_cast<uint64_t>(off), reinterpret_cast<void*>(static_cast<uintptr_t>(out.addr)), static_cast<uint64_t>(size))) {
+                log_err(off, size, "read failed", fs::rc::kGenericFailure);
+                return fs::rc::kGenericFailure;
+            }
+            return 0;
         });
         s.add_cmd(1, "Write", [](Request&, Response&) -> uint32_t { return kUnsupportedWrite; });
         s.add_cmd(2, "Flush", [](Request&, Response&) -> uint32_t { return 0; });
