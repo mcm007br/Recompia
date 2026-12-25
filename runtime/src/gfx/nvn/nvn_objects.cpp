@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Guest/host object binding and the memory pool registry (GPU address -> pool).
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <map>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 
@@ -92,10 +100,90 @@ void pool_unregister(MemoryPool* p) {
 namespace {
 constexpr uint64_t kFillLogMin = 64ull << 20;                         // smaller pools (uniform rings and the like) are not logged
 constexpr int kFillSteps[] = {50, 75, 90, 95, 99};
+
+constexpr size_t kRecentPlaced = 16;
+constexpr size_t kRecentFailed = 8;
+
+struct RecentPlacement {
+    const void* pool_base = nullptr;
+    uint64_t pool_size = 0;
+    uint32_t pool_flags = 0;
+    uint64_t offset = 0;
+    uint64_t size = 0;
+    uint64_t align = 0;
+    uint32_t tid = 0;
+    int w = 0, h = 0, depth = 0, levels = 0, layers = 0, format = 0;
+    char kind[12] = {};
+};
+
+struct RecentFailure {
+    const void* pool_base = nullptr;
+    uint64_t pool_size = 0;
+    uint64_t offset = 0;
+    uint64_t size = 0;
+    uint32_t tid = 0;
+    int w = 0, h = 0, format = 0;
+    char api[28] = {};
+    char why[56] = {};
+};
+
+std::mutex g_recent_mu;
+std::array<RecentPlacement, kRecentPlaced> g_recent_placed{};
+uint64_t g_recent_placed_seq = 0;
+std::array<RecentFailure, kRecentFailed> g_recent_failed{};
+uint64_t g_recent_failed_seq = 0;
+std::atomic<uint64_t> g_nvn_fail_total{0};
+std::atomic<int64_t> g_tex_pool_slots{0};
+std::atomic<int64_t> g_tex_pool_handles{0};
+
+void copy_cstr(char* dst, size_t cap, const char* src) {
+    if (!cap) return;
+    if (!src) { dst[0] = 0; return; }
+    std::snprintf(dst, cap, "%s", src);
+}
 }  // namespace
 
-void pool_note_placement(MemoryPool* p, uint64_t offset, uint64_t size, const char* kind, int w, int h, int format) {
+void texture_pool_slots_add(int64_t delta) { g_tex_pool_slots.fetch_add(delta, std::memory_order_relaxed); }
+void texture_pool_handles_add(int64_t delta) { g_tex_pool_handles.fetch_add(delta, std::memory_order_relaxed); }
+
+void pool_note_failure(const char* api, const char* why, const void* pool_base, uint64_t pool_size, uint64_t offset,
+                       uint64_t size, int w, int h, int format) {
+    g_nvn_fail_total.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(g_recent_mu);
+    RecentFailure& e = g_recent_failed[static_cast<size_t>(g_recent_failed_seq++ % kRecentFailed)];
+    e.pool_base = pool_base;
+    e.pool_size = pool_size;
+    e.offset = offset;
+    e.size = size;
+    e.tid = static_cast<uint32_t>(GetCurrentThreadId());
+    e.w = w;
+    e.h = h;
+    e.format = format;
+    copy_cstr(e.api, sizeof e.api, api);
+    copy_cstr(e.why, sizeof e.why, why);
+}
+
+void pool_note_placement(MemoryPool* p, uint64_t offset, uint64_t size, const char* kind, int w, int h, int format,
+                         uint64_t align, int depth, int levels, int layers) {
     if (!p || p->is_virtual || !p->size) return;
+    {
+        std::lock_guard<std::mutex> lk(g_recent_mu);
+        RecentPlacement& e = g_recent_placed[static_cast<size_t>(g_recent_placed_seq++ % kRecentPlaced)];
+        e.pool_base = p->base;
+        e.pool_size = p->size;
+        e.pool_flags = static_cast<uint32_t>(p->flags);
+        e.offset = offset;
+        e.size = size;
+        e.align = align;
+        e.tid = static_cast<uint32_t>(GetCurrentThreadId());
+        e.w = w;
+        e.h = h;
+        e.depth = depth;
+        e.levels = levels;
+        e.layers = layers;
+        e.format = format;
+        copy_cstr(e.kind, sizeof e.kind, kind ? kind : "?");
+    }
     p->placed_count.fetch_add(1, std::memory_order_relaxed);
     const uint64_t end = offset + size;
     uint64_t cur = p->placed_end.load(std::memory_order_relaxed);
@@ -114,6 +202,57 @@ void pool_note_placement(MemoryPool* p, uint64_t offset, uint64_t size, const ch
             "offset 0x%llx)", static_cast<void*>(p->base), static_cast<unsigned long long>(p->size >> 20), static_cast<unsigned>(p->flags),
             static_cast<double>(end) / (1 << 20), pct, static_cast<unsigned long long>(p->placed_count.load(std::memory_order_relaxed)),
             what, static_cast<unsigned long long>(size >> 10), static_cast<unsigned long long>(offset));
+}
+
+std::string recent_allocs_summary() {
+    std::string out;
+    char b[320];
+    std::snprintf(b, sizeof b, "nvn state: texture pool handles %lld / %lld slots, nvn init failures %llu\n",
+                  static_cast<long long>(g_tex_pool_handles.load(std::memory_order_relaxed)),
+                  static_cast<long long>(g_tex_pool_slots.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_nvn_fail_total.load(std::memory_order_relaxed)));
+    out += b;
+    std::unique_lock<std::mutex> lk(g_recent_mu, std::try_to_lock);
+    if (!lk.owns_lock()) {
+        out += "nvn recent: (busy)\n";
+        return out;
+    }
+    if (g_recent_failed_seq) {
+        out += "nvn recent init failures:\n";
+        const uint64_t count = std::min<uint64_t>(g_recent_failed_seq, kRecentFailed);
+        const uint64_t start = g_recent_failed_seq - count;
+        for (uint64_t i = start; i < g_recent_failed_seq; ++i) {
+            const RecentFailure& f = g_recent_failed[static_cast<size_t>(i % kRecentFailed)];
+            std::snprintf(b, sizeof b, "  [tid %u] %s: %s (pool %p/%llu MiB, ofs 0x%llx, size 0x%llx, %dx%d fmt %d)\n",
+                          f.tid, f.api, f.why, f.pool_base, static_cast<unsigned long long>(f.pool_size >> 20),
+                          static_cast<unsigned long long>(f.offset), static_cast<unsigned long long>(f.size),
+                          f.w, f.h, f.format);
+            out += b;
+        }
+    }
+    if (g_recent_placed_seq) {
+        out += "nvn recent placements (oldest to newest):\n";
+        const uint64_t count = std::min<uint64_t>(g_recent_placed_seq, kRecentPlaced);
+        const uint64_t start = g_recent_placed_seq - count;
+        for (uint64_t i = start; i < g_recent_placed_seq; ++i) {
+            const RecentPlacement& e = g_recent_placed[static_cast<size_t>(i % kRecentPlaced)];
+            if (e.w > 0) {
+                std::snprintf(b, sizeof b,
+                              "  [tid %u] %s %dx%dx%d lv=%d ly=%d fmt=%d size=0x%llx align=0x%llx pool=%p(%lluM,0x%x) +0x%llx\n",
+                              e.tid, e.kind, e.w, e.h, e.depth, e.levels, e.layers, e.format,
+                              static_cast<unsigned long long>(e.size), static_cast<unsigned long long>(e.align),
+                              e.pool_base, static_cast<unsigned long long>(e.pool_size >> 20), e.pool_flags,
+                              static_cast<unsigned long long>(e.offset));
+            } else {
+                std::snprintf(b, sizeof b, "  [tid %u] %s fmt=%d size=0x%llx pool=%p(%lluM,0x%x) +0x%llx\n",
+                              e.tid, e.kind, e.format, static_cast<unsigned long long>(e.size),
+                              e.pool_base, static_cast<unsigned long long>(e.pool_size >> 20), e.pool_flags,
+                              static_cast<unsigned long long>(e.offset));
+            }
+            out += b;
+        }
+    }
+    return out;
 }
 
 std::string pool_fill_report() {
@@ -170,3 +309,4 @@ PoolHit pool_lookup(uint64_t gpu_address) {
 }  // namespace nxrt::nvn::be
 
 std::string nxrt::nvn::pool_fill() { return be::pool_fill_report(); }
+std::string nxrt::nvn::recent_allocs_report() { return be::recent_allocs_summary(); }

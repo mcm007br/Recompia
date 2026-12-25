@@ -85,7 +85,19 @@ Ring g_ring;
 constexpr uint64_t kRingAlign = 256;       // >= every nonCoherentAtomSize and copy alignment in practice
 
 bool ring_wanted() {
-    static const bool on = config_get_bool("nvn", "pool_ring", true);
+    static const bool on = [] {
+        if (config_has("nvn", "pool_ring")) return config_get_bool("nvn", "pool_ring", true);
+        // Guarded workaround for Mali-G720-Immortalis MC12 (#1478): avoid the non-coherent (flags 0xb) readback ring and land
+        // directly from the coherent shadows. Overridable via [nvn] pool_ring = true.
+        if (facts::kPhone && active() && gfx::is_mali_g720_mc12(device().properties())) {
+            NXLOG_I(kTag,
+                    "pool landing ring: off on %s (coherent shadow landings; workaround for #1478; "
+                    "[nvn] pool_ring = true turns it back on)",
+                    device().properties().deviceName);
+            return false;
+        }
+        return true;
+    }();
     return facts::kPhone && diag::ab("pool_ring", on);
 }
 
@@ -325,7 +337,25 @@ void land_forget(PoolChunk& c) {
 }
 
 bool land_keep() {
-    static const bool on = config_get_bool("nvn", "pool_copy_land_keep", true);
+    static const bool on = [] {
+        if (config_has("nvn", "pool_copy_land_keep")) return config_get_bool("nvn", "pool_copy_land_keep", true);
+        // Guarded workaround for Mali-G720-Immortalis MC12 (#1478): on >4 KiB host-page kernels (e.g. 16 KiB Android 16),
+        // write_watch::owner_write_begin protects at 4 KiB granularity while the OS protects whole host pages; skip land_keep
+        // so sibling guest pages in the same host page never lose write tracking. Overridable via [nvn] pool_copy_land_keep = true.
+        if (facts::kPhone && active() && gfx::is_mali_g720_mc12(device().properties())) {
+            SYSTEM_INFO si{};
+            GetSystemInfo(&si);
+            if (si.dwPageSize > kPage) {
+                NXLOG_I(kTag,
+                        "pool_copy_land_keep: off on %s (host page size %lu > %llu; workaround for #1478; "
+                        "[nvn] pool_copy_land_keep = true turns it back on)",
+                        device().properties().deviceName, static_cast<unsigned long>(si.dwPageSize),
+                        static_cast<unsigned long long>(kPage));
+                return false;
+            }
+        }
+        return true;
+    }();
     return on;
 }
 

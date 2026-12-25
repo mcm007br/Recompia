@@ -632,6 +632,15 @@ uint64_t heap_planned() {
     return g_heap_size ? g_heap_size : g_default_heap.load();
 }
 
+uint64_t heap_ensure_reserve(uint64_t min_bytes) {
+    std::lock_guard lk(g_heap_mu);
+    if (g_heap_size) return g_heap_size;
+    const uint64_t cur = g_default_heap.load();
+    const uint64_t target = std::min(align_up(min_bytes, kAllocGranularity), kHeapMax);
+    if (target > cur) g_default_heap.store(target);
+    return g_default_heap.load();
+}
+
 bool heap_commit(uint64_t offset, uint64_t size) {
     std::lock_guard lk(g_heap_mu);
     if (!g_heap_size) {

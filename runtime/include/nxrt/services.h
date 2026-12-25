@@ -151,5 +151,7 @@ struct RomfsSummary {
     uint32_t base_files = 0;       // files that came from [fs] romfs_base
 };
 RomfsSummary romfs_summary();
+// Recent RomFS file reads and any host read failures (for resource-load failure logs). Never blocks.
+std::string romfs_recent_reads();
 
 }  // namespace nxrt::services

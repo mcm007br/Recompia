@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -25,6 +27,7 @@
 #include "nxrt/diag.h"
 #include "nxrt/log.h"
 #include "nxrt/nup.h"
+#include "nxrt/services.h"
 #include "nxrt/write_watch.h"
 
 namespace nxrt::services::fs {
@@ -556,6 +559,32 @@ struct OpenSlot {
     std::shared_ptr<HandleBox> box;
 };
 
+constexpr size_t kRecentReads = 16;
+struct RecentRead {
+    uint64_t file_ofs = 0;
+    uint64_t size = 0;
+    uint32_t tid = 0;
+    bool ok = true;
+    char tail[64] = {};
+};
+std::mutex g_recent_reads_mu;
+std::array<RecentRead, kRecentReads> g_recent_reads{};
+uint64_t g_recent_reads_seq = 0;
+std::atomic<uint64_t> g_romfs_read_failures{0};
+
+void note_recent_read(const std::string& path, uint64_t file_ofs, uint64_t size, bool ok) {
+    if (!ok) g_romfs_read_failures.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(g_recent_reads_mu);
+    RecentRead& r = g_recent_reads[static_cast<size_t>(g_recent_reads_seq++ % kRecentReads)];
+    r.file_ofs = file_ofs;
+    r.size = size;
+    r.tid = static_cast<uint32_t>(GetCurrentThreadId());
+    r.ok = ok;
+    const size_t n = path.size();
+    const char* s = n > sizeof(r.tail) - 1 ? path.c_str() + (n - (sizeof(r.tail) - 1)) : path.c_str();
+    std::snprintf(r.tail, sizeof r.tail, "%s", s);
+}
+
 }  // namespace
 
 struct RomfsImage::Impl {
@@ -602,8 +631,21 @@ struct RomfsImage::Impl {
 
     // Positioned reads (OVERLAPPED offset), so concurrent readers of one handle need no seek lock.
     bool read_host(uint32_t idx, uint64_t ofs, uint8_t* out, uint64_t n) const {
+        const FileRec& f = l.files[idx];
+        const uint64_t start_ofs = ofs, total_n = n;
+        const uint64_t file_ofs = start_ofs >= f.src ? start_ofs - f.src : start_ofs;
+        auto fail_read = [&](const char* why) {
+            note_recent_read(f.path, file_ofs, total_n, false);
+            static std::atomic<uint32_t> s_logs{0};
+            if (s_logs.fetch_add(1, std::memory_order_relaxed) < 32)
+                NXLOG_W("fs", "romfs: read_host failed (%s) on %s (+0x%llx, %llu B, host ofs 0x%llx, err %lu)",
+                        why, f.path.c_str(), static_cast<unsigned long long>(file_ofs),
+                        static_cast<unsigned long long>(total_n), static_cast<unsigned long long>(start_ofs),
+                        static_cast<unsigned long>(GetLastError()));
+            return false;
+        };
         std::shared_ptr<HandleBox> box = acquire(idx);
-        if (!box) return false;
+        if (!box) return fail_read("open failed");
         const mem::ww::OsWriteScope ws(out, n);   // ReadFile fails on a page the write tracker made read-only
         while (n > 0) {
             const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(n, 1ull << 30));
@@ -612,11 +654,12 @@ struct RomfsImage::Impl {
             ov.OffsetHigh = static_cast<DWORD>(ofs >> 32);
             DWORD got = 0;
             // A short read means the file shrank since build(): an error, not zeros.
-            if (!ReadFile(box->h, out, chunk, &got, &ov) || got != chunk) return false;
+            if (!ReadFile(box->h, out, chunk, &got, &ov) || got != chunk) return fail_read("ReadFile short/error");
             out += chunk;
             ofs += chunk;
             n -= chunk;
         }
+        note_recent_read(f.path, file_ofs, total_n, true);
         return true;
     }
 };
@@ -678,3 +721,29 @@ bool RomfsImage::file_extent(const std::string& path, uint64_t* offset, uint64_t
 }
 
 }  // namespace nxrt::services::fs
+
+std::string nxrt::services::romfs_recent_reads() {
+    std::string out;
+    char b[256];
+    std::snprintf(b, sizeof b, "romfs read failures: %llu\n",
+                  static_cast<unsigned long long>(fs::g_romfs_read_failures.load(std::memory_order_relaxed)));
+    out += b;
+    std::unique_lock<std::mutex> lk(fs::g_recent_reads_mu, std::try_to_lock);
+    if (!lk.owns_lock()) {
+        out += "romfs recent reads: (busy)\n";
+        return out;
+    }
+    if (fs::g_recent_reads_seq) {
+        out += "romfs recent reads (oldest to newest):\n";
+        const uint64_t count = std::min<uint64_t>(fs::g_recent_reads_seq, fs::kRecentReads);
+        const uint64_t start = fs::g_recent_reads_seq - count;
+        for (uint64_t i = start; i < fs::g_recent_reads_seq; ++i) {
+            const fs::RecentRead& r = fs::g_recent_reads[static_cast<size_t>(i % fs::kRecentReads)];
+            std::snprintf(b, sizeof b, "  [tid %u] %s +0x%llx (%llu B) %s\n", r.tid, r.tail,
+                          static_cast<unsigned long long>(r.file_ofs), static_cast<unsigned long long>(r.size),
+                          r.ok ? "ok" : "FAIL");
+            out += b;
+        }
+    }
+    return out;
+}

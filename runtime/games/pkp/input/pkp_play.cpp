@@ -25,6 +25,7 @@
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "nxrt/platform_facts.h"
+#include "play_display.h"
 
 namespace nxrt::games::pkp::play_detail {
 
@@ -143,6 +144,10 @@ void install_render(uint64_t base, const play::DisplaySettings& d, int window_w,
     // pixels, laid out as the game authored it. Sizes from 1920x1080 up stay the game's own (its text is then drawn at that size).
     const bool below_console = override_size && h < kTableH;
     if (!override_size || below_console) {
+        if (play::mc12_device()) {
+            int mw = kTableW, mh = kTableH;
+            game_target_memory(base, &mw, &mh);
+        }
         // The game's own size (the back end's [gfx] render_scale enlarges it). Its dynamic resolution still drops the scene viewport below
         // 1920x1080 when frames run late (1664x936 seen at 1440p: the scene then covers part of the targets, a hard-edged band): with
         // [display] dynamic_resolution off, the per-frame copy of the parameters keeps the top level ([upscale] scene_scale below it).

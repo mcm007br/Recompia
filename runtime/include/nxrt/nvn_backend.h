@@ -84,5 +84,7 @@ BackendStats backend_stats();
 std::string backend_unsupported_report();
 // How full the game's memory pools are: one line per live pool of 1 MiB and up, for logs. Never blocks.
 std::string pool_fill();
+// Recent NVN placements, any failed NVN resource initialisations, and texture-pool occupancy, for failure logs. Never blocks.
+std::string recent_allocs_report();
 
 }  // namespace nxrt::nvn

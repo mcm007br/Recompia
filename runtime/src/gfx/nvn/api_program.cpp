@@ -139,6 +139,14 @@ NVNboolean nvnProgramSetShaders(NVNprogram* program, int count, const NVNshaderD
         const uint8_t* code = host_ptr(shaders[k].data);
         const uint8_t* control = static_cast<const uint8_t*>(shaders[k].control);
         const ShaderInfo* si = (code && control) ? shader_cache().find(code, control) : nullptr;
+        if (shaders[k].data && control) {
+            const uint32_t code_bytes = si ? si->control.code_size : read_control(control).code_size;
+            if (code_bytes > 0 && code_bytes <= kMaxLogHashBytes) {
+                const PoolHit hit = pool_lookup(shaders[k].data);
+                if (hit.pool && !hit.pool->is_virtual && hit.offset + code_bytes <= hit.pool->size)
+                    pool_note_placement(hit.pool, hit.offset, code_bytes, "shader", 0, 0, si ? nvn_stage_of(si->stage) : -1);
+            }
+        }
         if (!si) {
             report_missing(code, control);
             if (code && control) {   // remembered for the trace of the program's binds and dispatches

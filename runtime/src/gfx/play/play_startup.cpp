@@ -2,6 +2,7 @@
 // Play mode: loading the settings, start and stop, the process exit and the public API (play.h).
 #include "play_state.h"
 #include "nxrt/key_state.h"
+#include "nxrt/memory.h"
 #include "nxrt/mod_draw.h"
 #include "nxrt/perf_report.h"
 #include "nxrt/platform_facts.h"
@@ -234,6 +235,12 @@ static bool is_small(uint64_t vram) { return vram != 0 && vram <= (4608ull << 20
 
 bool small_video_memory(const DisplaySettings& d) { return d.vram_cap && is_small(video_memory_bytes(g().device)); }
 
+bool mc12_device() {
+    if constexpr (!facts::kPhone) return false;
+    const gfx::Device* dev = g().device;
+    return dev && gfx::is_mali_g720_mc12(dev->properties());
+}
+
 static void cap_default_size(const DisplaySettings& d, gfx::Device* dev, int* ww, int* wh) {
     if (!d.vram_cap) return;
     if (d.render_width > 0 && d.render_height > 0) return;
@@ -244,7 +251,7 @@ static void cap_default_size(const DisplaySettings& d, gfx::Device* dev, int* ww
     // Overridable via [display] mc12_target_cap = false, [display] vram_cap = 0, or explicit render_width/render_height/render_scale.
     if (facts::kPhone && dev && config_get_bool("display", "mc12_target_cap", true)) {
         const VkPhysicalDeviceProperties& props = dev->properties();
-        if (props.vendorID == 0x13b5 && std::strstr(props.deviceName, "Mali-G720-Immortalis MC12") != nullptr) {
+        if (gfx::is_mali_g720_mc12(props)) {
             const int w0 = *ww, h0 = *wh;
             const int max_w = w0 >= h0 ? 1920 : 1200;
             const int max_h = w0 >= h0 ? 1200 : 1920;
@@ -362,6 +369,18 @@ bool start(const StartOptions& opt) {
         if (st.window && wh > ww && platform::landscape_only()) std::swap(ww, wh);
         display_tuning(st.settings.display);
         cap_default_size(st.settings.display, st.device, &ww, &wh);
+        // Guarded workaround for Mali-G720-Immortalis MC12 (#1478): raise the virtual heap reserve to kHeapMax (12 GiB) before the
+        // game layer sizes its pools and told memory, so a low [memory] heap_gb (e.g. 9) does not starve CPU malloc or grown pools.
+        // Untouched virtual pages in the private heap cost 0 physical RAM. Overridable via [memory] mc12_memory_headroom = false.
+        if (mc12_device() && config_get_bool("memory", "mc12_memory_headroom", true)) {
+            const uint64_t before = mem::heap_planned();
+            const uint64_t after = mem::heap_ensure_reserve(mem::kHeapMax);
+            NXLOG_I(kTag,
+                    "mc12_memory_headroom: %s: virtual heap reserve %llu MiB -> %llu MiB (workaround for #1478; "
+                    "[memory] mc12_memory_headroom = false turns it off)",
+                    st.device->properties().deviceName, static_cast<unsigned long long>(before >> 20),
+                    static_cast<unsigned long long>(after >> 20));
+        }
         if (gp && gp->install_render) gp->install_render(st.base, st.settings.display, ww, wh);   // the game's display options, tone curve
     }
     // the frame boundary, then the game's input, camera, lock-on and menu hooks (hooks of one address run in registration order)

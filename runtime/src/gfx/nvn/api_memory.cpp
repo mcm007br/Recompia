@@ -106,6 +106,8 @@ void texture_pool_gone(const TexturePool* tp) {
     int64_t used = 0;
     for (const TexturePool::Entry& e : tp->entries) used += e.used ? 1 : 0;
     g_texture_handles.sub(used);
+    texture_pool_handles_add(-used);
+    texture_pool_slots_add(-static_cast<int64_t>(tp->count));
     g_texture_pools.sub(1);
 }
 void sampler_pool_gone(const SamplerPool* sp) {
@@ -143,11 +145,13 @@ NVNboolean nvnMemoryPoolInitialize(NVNmemoryPool* pool, const NVNmemoryPoolBuild
     const MemoryPoolBuilderInfo info = decode(builder);
     const bool is_virtual = (info.flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) != 0;
     if (info.size == 0 || info.size > kMaxPoolSize) {
+        pool_note_failure("nvnMemoryPoolInitialize", "unusable size", info.storage, info.size, 0, info.size);
         NXLOG_W(kTag, "nvnMemoryPoolInitialize: size %llu is not usable, pool not created",
                 static_cast<unsigned long long>(info.size));
         return 0;
     }
     if (!is_virtual && !info.storage) {
+        pool_note_failure("nvnMemoryPoolInitialize", "non-virtual pool has no storage", nullptr, info.size, 0, info.size);
         NXLOG_W(kTag, "nvnMemoryPoolInitialize: a non-virtual pool has no storage, pool not created");
         return 0;
     }
@@ -278,9 +282,14 @@ NVNboolean nvnBufferInitialize(NVNbuffer* buffer, const NVNbufferBuilder* builde
     if (!buffer || !builder) return 0;
     const BufferBuilderInfo info = decode(builder);
     MemoryPool* pool = pool_of_guest(info.pool);
-    if (!pool || info.offset < 0) return 0;
+    if (!pool || info.offset < 0) {
+        pool_note_failure("nvnBufferInitialize", !pool ? "no pool" : "negative offset", pool ? pool->base : nullptr,
+                          pool ? pool->size : 0, info.offset >= 0 ? static_cast<uint64_t>(info.offset) : 0, info.size);
+        return 0;
+    }
     const uint64_t off = static_cast<uint64_t>(info.offset);
     if (off > pool->size || info.size > pool->size - off) {
+        pool_note_failure("nvnBufferInitialize", "does not fit in pool", pool->base, pool->size, off, info.size);
         NXLOG_W(kTag, "nvnBufferInitialize: %llu+%llu bytes do not fit in a pool of %llu, buffer not created",
                 static_cast<unsigned long long>(off), static_cast<unsigned long long>(info.size),
                 static_cast<unsigned long long>(pool->size));
@@ -383,6 +392,9 @@ NVNboolean nvnTexturePoolInitialize(NVNtexturePool* pool, const NVNmemoryPool* m
     if (!pool) return 0;
     MemoryPool* mem = pool_of_guest(memory);
     if (!mem || count < 0) {
+        pool_note_failure("nvnTexturePoolInitialize", !mem ? "no memory pool" : "negative count", mem ? mem->base : nullptr,
+                          mem ? mem->size : 0, offset >= 0 ? static_cast<uint64_t>(offset) : 0,
+                          count > 0 ? static_cast<uint64_t>(count) : 0);
         NVN_WARN_ONCE("nvnTexturePoolInitialize: the memory pool is not a live pool or the count is negative; pool not created");
         return 0;
     }
@@ -398,6 +410,7 @@ NVNboolean nvnTexturePoolInitialize(NVNtexturePool* pool, const NVNmemoryPool* m
     tp->entries.resize(static_cast<size_t>(count));
     owner_slot_set(pool, reinterpret_cast<uint64_t>(memory));
     bind_guest(pool, tp);
+    texture_pool_slots_add(count);
     g_texture_pools.add(1);
     return 1;
 }
@@ -417,6 +430,8 @@ void texture_pool_register(const NVNtexturePool* pool, int id, const NVNtexture*
     TexturePool* tp = host_of<TexturePool>(pool);
     if (!tp) return;
     if (id < 0 || id >= tp->count) {
+        pool_note_failure("nvnTexturePoolRegister", "texture id out of range", tp->mem ? tp->mem->base : nullptr,
+                          tp->mem ? tp->mem->size : 0, static_cast<uint64_t>(id), static_cast<uint64_t>(tp->count));
         NVN_WARN_ONCE("nvnTexturePoolRegister: a texture id outside the pool is ignored");
         return;
     }
@@ -440,7 +455,10 @@ void texture_pool_register(const NVNtexturePool* pool, int id, const NVNtexture*
     old = std::exchange(e.tex, Ref<Texture>::share(t));
     e.view = info;
     e.has_view = has_view;
-    if (!e.used) g_texture_handles.add(1);
+    if (!e.used) {
+        g_texture_handles.add(1);
+        texture_pool_handles_add(1);
+    }
     e.used = true;
     be::tx_mark(be::TxMark::Reg, t);
     be::g_tex_scan_epoch.fetch_add(1, std::memory_order_relaxed);   // a new texture sits behind this id now

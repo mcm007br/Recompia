@@ -91,6 +91,9 @@ bool heap_has_section();                        // false: private memory, no oth
 bool zero_reclaim_on();
 uint64_t heap_reserved();                       // section size
 uint64_t heap_planned();                        // section size, or before the heap exists the size heap_create(0) makes
+// Raises the planned heap section size to at least min_bytes (clamped to kHeapMax) before heap_create runs; returns the resulting
+// planned/reserved size (no-op once the heap exists).
+uint64_t heap_ensure_reserve(uint64_t min_bytes);
 bool heap_commit(uint64_t offset, uint64_t size);     // commit [kHeapBase+offset, +size) (page granularity)
 uint32_t heap_commit_error();                   // GetLastError of the last heap_commit that failed (0: none failed)
 bool heap_decommit(uint64_t offset, uint64_t size);

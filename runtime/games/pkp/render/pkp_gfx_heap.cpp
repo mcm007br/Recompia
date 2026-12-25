@@ -34,10 +34,12 @@
 #include <cmath>
 #include <cstring>
 
+#include "nxrt/config.h"
 #include "nxrt/hooks.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "nxrt/svc.h"
+#include "play_display.h"
 
 namespace nxrt::games::pkp {
 
@@ -47,7 +49,7 @@ constexpr const char* kTag = "pkp";
 
 constexpr uint64_t kPassConfig = M(0x12754d8);     // mid: 0x112ec80 calling the graphics init 0x1793db0 (x1 = sp+8, the config)
 constexpr uint64_t kArenaConfig = M(0x1275fd8);    // mid: the memory-config callback 0x112fae4 branching on (x3 = the struct)
-constexpr uint64_t kGeneralOff = 0x40, kRtOff = 0xa0;   // from sp at kPassConfig
+constexpr uint64_t kGeneralOff = 0x40, kRtOff = 0xa0, kShaderOff = 0xd0;   // from sp at kPassConfig
 constexpr uint64_t kArenaOff = 0x48;                    // from x3 at kArenaConfig
 
 constexpr uint64_t kMiB = 1ull << 20;
@@ -61,6 +63,15 @@ constexpr int64_t kConsolePixels = 1920ll * 1080;
 constexpr int64_t kMaxPixels = 3840ll * 2160;       // the largest game target size known to load the world (see the top of this file)
 constexpr uint64_t kGeneralPerPixel = 56;
 constexpr uint64_t kRtPerPixel = 160, kRtAt1080 = 9376ull * kMiB / 10, kRtMargin = 1024 * kMiB;
+// Guarded Mali-G720-Immortalis MC12 headroom (#1478): give both NVN pools generous tail/fragmentation margin (general +256 MiB,
+// RT up to the 4095 MiB 32-bit-safe cap) and raise told memory to at least 11 GiB (matching Switch 2 desktop CPU heap headroom).
+// Opt-out via [memory] mc12_memory_headroom = false.
+constexpr uint64_t kMc12ExtraGeneral = 256 * kMiB;
+constexpr uint64_t kMc12ToldMin = 11264 * kMiB;
+
+bool mc12_memory_headroom_on() {
+    return play::mc12_device() && config_get_bool("memory", "mc12_memory_headroom", true);
+}
 
 uint64_t round_up_mib(uint64_t v) { return (v + kMiB - 1) / kMiB * kMiB; }
 
@@ -73,7 +84,11 @@ GfxHeapPlan plan_for(int w, int h) {
     // the console's headroom kept (3500 MiB + the extra targets), up to the cap; never less than start-up use + 1 GiB (fits() checks that)
     const uint64_t rt_want = std::min(kRtPool + round_up_mib(kRtPerPixel * dpx), kPoolCap);
     const uint64_t rt_need = round_up_mib(kRtAt1080 + kRtPerPixel * dpx + kRtMargin);
-    const uint64_t rt = std::max(rt_want, rt_need);
+    uint64_t rt = std::max(rt_want, rt_need);
+    if (mc12_memory_headroom_on()) {
+        p.extra_general = std::min(p.extra_general + kMc12ExtraGeneral, kPoolCap - kGeneralPool);
+        rt = std::max(rt, kPoolCap);
+    }
     p.extra_rt = rt > kRtPool ? rt - kRtPool : 0;
     p.general = kGeneralPool + p.extra_general;
     p.rt = kRtPool + p.extra_rt;
@@ -111,9 +126,12 @@ int hook_pass_config(::Ctx* c, uint64_t, void*) {
     }
     wr<uint64_t>(sp + kGeneralOff, hp.plan.general);
     wr<uint64_t>(sp + kRtOff, hp.plan.rt);
-    if (hp.cfg_calls.fetch_add(1) == 0)
-        NXLOG_I(kTag, "graphics pools: general %llu MiB, render targets %llu MiB", static_cast<unsigned long long>(hp.plan.general / kMiB),
-                static_cast<unsigned long long>(hp.plan.rt / kMiB));
+    if (hp.cfg_calls.fetch_add(1) == 0) {
+        const uint64_t sh = mem::is_mapped(sp + kShaderOff, 8) ? rd<uint64_t>(sp + kShaderOff) : 0;
+        NXLOG_I(kTag, "graphics pools: general %llu MiB, render targets %llu MiB (shader slot %llu MiB)",
+                static_cast<unsigned long long>(hp.plan.general / kMiB),
+                static_cast<unsigned long long>(hp.plan.rt / kMiB), static_cast<unsigned long long>(sh / kMiB));
+    }
     return 0;
 }
 
@@ -177,11 +195,23 @@ void gfx_heap_install(uint64_t base, const GfxHeapPlan& plan, HookSet& hooks) {
     // (an app_memory_mb raised by hand, the #1289 workaround, keeps booting as before).
     const uint64_t told = svc_total_memory(), section = mem::heap_planned(), grow = plan.extra_general + plan.extra_rt;
     const uint64_t room = !section ? grow : section + kGameHeapKept > told ? section + kGameHeapKept - told : 0;
-    if (grow > room)
-        NXLOG_W(kTag, "told memory: +%llu MiB of the +%llu MiB the arena needs fit the %llu MiB heap section; raise [memory] heap_gb",
-                static_cast<unsigned long long>(room / kMiB), static_cast<unsigned long long>(grow / kMiB),
-                static_cast<unsigned long long>(section / kMiB));
-    svc_add_total_memory(std::min(grow, room), "the grown graphics arena");
+    const bool mc12_headroom = mc12_memory_headroom_on();
+    uint64_t want_add = grow;
+    if (mc12_headroom && kMc12ToldMin > told) want_add = std::max(want_add, kMc12ToldMin - told);
+    if (want_add > room)
+        NXLOG_W(kTag, "told memory: +%llu MiB of the +%llu MiB %s fit the %llu MiB heap section; raise [memory] heap_gb",
+                static_cast<unsigned long long>(room / kMiB), static_cast<unsigned long long>(want_add / kMiB),
+                mc12_headroom ? "wanted" : "the arena needs", static_cast<unsigned long long>(section / kMiB));
+    const uint64_t added = std::min(want_add, room);
+    svc_add_total_memory(added, mc12_headroom ? "the grown graphics arena + MC12 heap headroom" : "the grown graphics arena");
+    if (mc12_headroom)
+        NXLOG_I(kTag,
+                "mc12_memory_headroom: told memory %llu MiB -> %llu MiB (+%llu MiB, section %llu MiB; "
+                "general %llu MiB, render targets %llu MiB, arena %llu MiB; [memory] mc12_memory_headroom = false turns it off)",
+                static_cast<unsigned long long>(told / kMiB), static_cast<unsigned long long>(svc_total_memory() / kMiB),
+                static_cast<unsigned long long>(added / kMiB), static_cast<unsigned long long>(section / kMiB),
+                static_cast<unsigned long long>(plan.general / kMiB), static_cast<unsigned long long>(plan.rt / kMiB),
+                static_cast<unsigned long long>(plan.arena / kMiB));
     NXLOG_I(kTag, "graphics pools for %dx%d game targets: general +%llu MiB (%llu MiB), render targets +%llu MiB (%llu MiB), arena 0x%llx (+%llu MiB)",
             plan.w, plan.h, static_cast<unsigned long long>(plan.extra_general / kMiB), static_cast<unsigned long long>(plan.general / kMiB),
             static_cast<unsigned long long>(plan.extra_rt / kMiB), static_cast<unsigned long long>(plan.rt / kMiB),

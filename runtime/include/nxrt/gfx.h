@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -31,6 +32,11 @@ namespace nxrt::extras { class LowLatency; }
 namespace nxrt::gfx {
 
 // ---- GPU choice -------------------------------------------------------------------------------------------------------
+// True when the Vulkan physical device is the Mali-G720-Immortalis MC12 (Galaxy Tab S10 Ultra, #1478).
+inline bool is_mali_g720_mc12(const VkPhysicalDeviceProperties& p) {
+    return p.vendorID == 0x13b5 && std::strstr(p.deviceName, "Mali-G720-Immortalis MC12") != nullptr;
+}
+
 // The rule alone (testable without a GPU). type = VkPhysicalDeviceType (0 other, 1 integrated, 2 discrete, 3 virtual, 4 cpu).
 struct GpuCandidate {
     std::string name;

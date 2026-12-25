@@ -202,15 +202,18 @@ NVNboolean nvnTextureInitialize(NVNtexture* texture, const NVNtextureBuilder* bu
     if (!texture || !builder) return 0;
     const TextureBuilderInfo info = decode(builder);
     const TexLayout L = be::compute_texture_layout(info);
+    MemoryPool* pool = be::host_of<MemoryPool>(info.pool);
     static std::atomic<int> s_fail_logs{0};
     auto fail = [&](const char* why) -> NVNboolean {
+        be::pool_note_failure("nvnTextureInitialize", why, pool ? pool->base : nullptr, pool ? pool->size : 0,
+                              info.offset >= 0 ? static_cast<uint64_t>(info.offset) : 0, L.valid ? L.storage_size : 0,
+                              info.width, info.height, info.format);
         if (s_fail_logs.fetch_add(1) < 16)
             NXLOG_W("nvn", "nvnTextureInitialize: %s (target %d, format %d, %dx%dx%d, offset %lld): texture not created", why, info.target,
                     info.format, info.width, info.height, info.depth, static_cast<long long>(info.offset));
         return 0;
     };
     if (!L.valid) return fail("no layout for this target/format/size");
-    MemoryPool* pool = be::host_of<MemoryPool>(info.pool);
     if (!pool) return fail("no pool, or a pool that is not ours");
     if (!pool->is_virtual && (info.offset < 0 || static_cast<uint64_t>(info.offset) + L.storage_size > pool->size)) {
         static std::atomic<int> s_size_logs{0};
@@ -231,7 +234,8 @@ NVNboolean nvnTextureInitialize(NVNtexture* texture, const NVNtextureBuilder* bu
     }
     t->storage_size = L.storage_size;
     if (!pool->is_virtual)
-        be::pool_note_placement(pool, static_cast<uint64_t>(info.offset), L.storage_size, "texture", info.width, info.height, info.format);
+        be::pool_note_placement(pool, static_cast<uint64_t>(info.offset), L.storage_size, "texture", info.width, info.height, info.format,
+                                L.alignment, info.depth, static_cast<int>(L.levels), static_cast<int>(L.layers));
     t->block_linear = L.block_linear;
     t->block_height_gobs = L.block_linear ? L.layout.levels[0].gob_blocks_y : 0;
     t->is_display = (info.flags & NVN_TEXTURE_FLAGS_DISPLAY) != 0;

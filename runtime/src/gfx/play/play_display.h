@@ -45,4 +45,7 @@ struct DisplayLive {
 // The renderer's sampler tuning from the settings ([display] anisotropy, lod_bias): at start and whenever the settings change.
 void display_tuning(const DisplaySettings& d);
 
+// True on Android when the active Vulkan device is Mali-G720-Immortalis MC12 (Galaxy Tab S10 Ultra, #1478).
+bool mc12_device();
+
 }  // namespace nxrt::play

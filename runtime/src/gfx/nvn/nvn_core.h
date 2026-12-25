@@ -197,11 +197,20 @@ void pool_unregister(MemoryPool* p);
 PoolHit pool_lookup(uint64_t gpu_address);          // pool is null when the address is in no pool
 uint64_t pool_registry_gen();                       // bumped by every pool_register / pool_unregister (pool_lookup's cache)
 // A texture or buffer was placed at [offset, offset + size) of a pool: raises its highest placed end and, for pools of 64 MiB and up, logs
-// once each time that end passes 50, 75, 90, 95 and 99% of the pool, naming what crossed it (`kind` "texture" or "buffer"; a texture's
-// width, height and NVN format, 0 otherwise: text is only made when a line is logged). Any thread.
-void pool_note_placement(MemoryPool* p, uint64_t offset, uint64_t size, const char* kind, int w = 0, int h = 0, int format = 0);
+// once each time that end passes 50, 75, 90, 95 and 99% of the pool, naming what crossed it (`kind` "texture", "buffer", or "shader"; a
+// texture's width, height and NVN format, 0 otherwise: text is only made when a line is logged). Any thread.
+void pool_note_placement(MemoryPool* p, uint64_t offset, uint64_t size, const char* kind, int w = 0, int h = 0, int format = 0,
+                         uint64_t align = 0, int depth = 0, int levels = 0, int layers = 0);
+// Records an NVN resource creation or registration failure in a small ring for recent_allocs_summary(). Any thread.
+void pool_note_failure(const char* api, const char* why, const void* pool_base, uint64_t pool_size, uint64_t offset,
+                       uint64_t size, int w = 0, int h = 0, int format = 0);
+// Live texture-pool capacity and registered handle count (for recent_allocs_summary()). Any thread.
+void texture_pool_slots_add(int64_t delta);
+void texture_pool_handles_add(int64_t delta);
 // The fill of every live pool of 1 MiB and up, one line each (the freeze dump's and the crash report's "graphics pools" section). Never blocks.
 std::string pool_fill_report();
+// Recent placements, any NVN creation failures, and texture-pool occupancy. Never blocks.
+std::string recent_allocs_summary();
 inline uint8_t* host_ptr(uint64_t gpu_address) { return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(gpu_address)); }
 
 // The data of an NVNbuffer (0x30 bytes in the game's memory).

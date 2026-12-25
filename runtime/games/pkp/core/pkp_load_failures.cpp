@@ -11,15 +11,23 @@
 #include "core/pkp_game_version.h"
 #include "core/pkp_guest.h"
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <string>
 
 #include "nxrt/diag.h"
 #include "nxrt/log.h"
+#include "nxrt/memory.h"
 #include "nxrt/nvn_backend.h"
 #include "nxrt/nxmodule.h"
+#include "nxrt/services.h"
 #include "nxrt/svc.h"
 
 namespace nxrt::games::pkp {
@@ -46,6 +54,7 @@ constexpr uint32_t kMaxLines = 32;
 
 std::atomic<uint64_t> g_base{0};
 std::atomic<uint32_t> g_failures{0};
+std::atomic<uint32_t> g_ctx_dumps{0};
 
 uint32_t state_of(uint64_t manager) {
     uint32_t v = 0;
@@ -75,18 +84,100 @@ void log_heap_snapshot(::Ctx* c) {
             static_cast<unsigned long long>(svc_current_heap_size() / kMiB));
 }
 
+void log_multiline(const std::string& text) {
+    for (size_t at = 0; at < text.size();) {
+        const size_t end = text.find('\n', at), stop = end == std::string::npos ? text.size() : end;
+        if (stop > at) NXLOG_W(kTag, "resource loading: %.*s", static_cast<int>(stop - at), text.c_str() + at);
+        at = stop + 1;
+    }
+}
+
+bool has_printable_run(const uint8_t* p, size_t n, size_t min_len, std::string& out) {
+    size_t len = 0;
+    while (len < n && p[len] >= 0x20 && p[len] < 0x7f) ++len;
+    if (len < min_len) return false;
+    out.assign(reinterpret_cast<const char*>(p), len);
+    return true;
+}
+
+bool has_known_magic(const uint8_t* p, size_t n) {
+    static constexpr const char* kMagics[] = {"G1T", "G1M", "G2S", "KTGL", "KTSR", "GT1G", "KTSL", "IDRK", "RDB", "KTF2", "FRES"};
+    for (const char* m : kMagics) {
+        const size_t ml = std::strlen(m);
+        for (size_t i = 0; i + ml <= n; ++i)
+            if (std::memcmp(p + i, m, ml) == 0) return true;
+    }
+    return false;
+}
+
+void probe_reg_ptr(const char* name, uint64_t val, bool always_dump) {
+    uint8_t buf[64]{};
+    if (!guest::read(val, buf, sizeof buf)) return;
+    std::string str;
+    const bool ascii = has_printable_run(buf, sizeof buf, 4, str);
+    const bool magic = has_known_magic(buf, sizeof buf);
+    if (ascii || magic || always_dump) {
+        char hex[3 * 32 + 1]{};
+        for (int i = 0; i < 32; ++i) std::snprintf(hex + i * 3, 4, "%02x ", buf[i]);
+        char prev[33]{};
+        for (int i = 0; i < 32; ++i) prev[i] = (buf[i] >= 0x20 && buf[i] < 0x7f) ? static_cast<char>(buf[i]) : '.';
+        NXLOG_W(kTag, "resource loading:   %s=0x%llx -> [%s] |%s|%s%s", name, static_cast<unsigned long long>(val), hex, prev,
+                ascii ? " str=" : "", ascii ? str.c_str() : "");
+    }
+    if (!always_dump) return;
+    for (size_t off = 0; off <= 0x28; off += 8) {
+        uint64_t sub = 0;
+        std::memcpy(&sub, buf + off, 8);
+        uint8_t sbuf[64]{};
+        std::string sstr;
+        if (guest::read(sub, sbuf, sizeof sbuf) && (has_printable_run(sbuf, sizeof sbuf, 4, sstr) || has_known_magic(sbuf, sizeof sbuf))) {
+            char sprev[33]{};
+            for (int i = 0; i < 32; ++i) sprev[i] = (sbuf[i] >= 0x20 && sbuf[i] < 0x7f) ? static_cast<char>(sbuf[i]) : '.';
+            NXLOG_W(kTag, "resource loading:     [%s+0x%zx]=0x%llx -> |%s|%s%s", name, off, static_cast<unsigned long long>(sub), sprev,
+                    sstr.empty() ? "" : " str=", sstr.c_str());
+        }
+    }
+}
+
+void log_load_context(const ::Ctx* c) {
+    if (!c) return;
+    NXLOG_W(kTag, "resource loading: regs x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx x5=%llx x6=%llx x7=%llx",
+            static_cast<unsigned long long>(c->x[0]), static_cast<unsigned long long>(c->x[1]),
+            static_cast<unsigned long long>(c->x[2]), static_cast<unsigned long long>(c->x[3]),
+            static_cast<unsigned long long>(c->x[4]), static_cast<unsigned long long>(c->x[5]),
+            static_cast<unsigned long long>(c->x[6]), static_cast<unsigned long long>(c->x[7]));
+    NXLOG_W(kTag, "resource loading: regs x19=%llx x20=%llx x21=%llx x22=%llx x23=%llx x24=%llx x25=%llx x26=%llx x27=%llx x28=%llx sp=%llx lr=%llx",
+            static_cast<unsigned long long>(c->x[19]), static_cast<unsigned long long>(c->x[20]),
+            static_cast<unsigned long long>(c->x[21]), static_cast<unsigned long long>(c->x[22]),
+            static_cast<unsigned long long>(c->x[23]), static_cast<unsigned long long>(c->x[24]),
+            static_cast<unsigned long long>(c->x[25]), static_cast<unsigned long long>(c->x[26]),
+            static_cast<unsigned long long>(c->x[27]), static_cast<unsigned long long>(c->x[28]),
+            static_cast<unsigned long long>(c->x[31]), static_cast<unsigned long long>(c->x[30]));
+    static constexpr struct { const char* name; int idx; bool always; } kProbes[] = {
+        {"x0", 0, true}, {"x2", 2, true}, {"x3", 3, true}, {"x4", 4, false}, {"x5", 5, false},
+        {"x19", 19, true}, {"x20", 20, true}, {"x21", 21, true}, {"x22", 22, true}, {"x23", 23, true},
+        {"x24", 24, true}, {"x25", 25, false}, {"x26", 26, false}, {"x27", 27, false}, {"x28", 28, false},
+    };
+    for (const auto& p : kProbes) probe_reg_ptr(p.name, c->x[p.idx], p.always);
+}
+
 // Whether this failure gets a line. The first one also says what it means, how full the graphics pools are, and how much CPU heap is left.
 bool count_failure(::Ctx* c) {
     const uint32_t n = g_failures.fetch_add(1, std::memory_order_relaxed);
     if (n == 0) {
         NXLOG_W(kTag, "resource loading: the game could not create a resource (next lines) and loads nothing more after that");
-        const std::string pools = nvn::pool_fill();
-        for (size_t at = 0; at < pools.size();) {
-            const size_t end = pools.find('\n', at), stop = end == std::string::npos ? pools.size() : end;
-            NXLOG_W(kTag, "resource loading: %.*s", static_cast<int>(stop - at), pools.c_str() + at);
-            at = stop + 1;
-        }
+        log_multiline(nvn::pool_fill());
         log_heap_snapshot(c);
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        NXLOG_W(kTag, "resource loading: host tid %lu, page %lu B, told %llu MiB, heap reserved %llu MiB, committed %llu MiB, charged %llu MiB",
+                static_cast<unsigned long>(GetCurrentThreadId()), static_cast<unsigned long>(si.dwPageSize),
+                static_cast<unsigned long long>(svc_total_memory() / kMiB),
+                static_cast<unsigned long long>(mem::heap_reserved() / kMiB),
+                static_cast<unsigned long long>(mem::heap_committed() / kMiB),
+                static_cast<unsigned long long>(mem::heap_charged() / kMiB));
+        log_multiline(nvn::recent_allocs_report());
+        log_multiline(services::romfs_recent_reads());
     }
     return n < kMaxLines;
 }
@@ -103,8 +194,10 @@ int hook_create_failed(::Ctx* c, uint64_t, void*) {
 }
 
 int load_failed(::Ctx* c, uint64_t manager, const char* path) {
-    if (count_failure(c))
+    if (count_failure(c)) {
         NXLOG_W(kTag, "resource loading: file %u failed (%s, manager state 0x%08x)", static_cast<uint32_t>(c->x[1]), path, state_of(manager));
+        if (g_ctx_dumps.fetch_add(1, std::memory_order_relaxed) < 4) log_load_context(c);
+    }
     return 0;
 }
 int hook_load_failed_a(::Ctx* c, uint64_t, void*) { return load_failed(c, c->x[25], "path A"); }
@@ -133,7 +226,10 @@ void install(const FeatureInstall& in) {
     std::call_once(once, [] { diag_add_report(&report); });
 }
 
-void remove() { g_failures = 0; }   // g_base stays: a loader thread may still be inside a hook
+void remove() {
+    g_failures = 0;
+    g_ctx_dumps = 0;
+}   // g_base stays: a loader thread may still be inside a hook
 
 }  // namespace
 
