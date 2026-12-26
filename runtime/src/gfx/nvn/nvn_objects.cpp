@@ -149,6 +149,56 @@ uint64_t g_recent_finalized_seq = 0;
 std::atomic<uint64_t> g_nvn_fail_total{0};
 std::atomic<int64_t> g_tex_pool_slots{0};
 std::atomic<int64_t> g_tex_pool_handles{0};
+std::atomic<int64_t> g_smp_pool_slots{0};
+std::atomic<int64_t> g_smp_pool_handles{0};
+
+struct NvnObjStats {
+    std::atomic<uint64_t> ok{0};
+    std::atomic<uint64_t> fail{0};
+};
+std::array<NvnObjStats, static_cast<size_t>(NvnObjKind::Count)> g_obj_stats{};
+std::atomic<uint64_t> g_prog_set_unlinked{0};
+
+const char* obj_kind_name(NvnObjKind k) {
+    switch (k) {
+        case NvnObjKind::MemoryPool: return "mempool";
+        case NvnObjKind::Buffer: return "buffer";
+        case NvnObjKind::TexturePool: return "texpool";
+        case NvnObjKind::SamplerPool: return "smppool";
+        case NvnObjKind::Sampler: return "sampler";
+        case NvnObjKind::Program: return "program";
+        case NvnObjKind::ProgramSetShaders: return "set_shaders";
+        case NvnObjKind::CommandBuffer: return "cmdbuf";
+        case NvnObjKind::Sync: return "sync";
+        case NvnObjKind::Event: return "event";
+        case NvnObjKind::Window: return "window";
+        case NvnObjKind::MapVirtual: return "map_virtual";
+        default: return "?";
+    }
+}
+
+struct LiveTexRec {
+    const Texture* tex = nullptr;
+    uint64_t start = 0;
+    uint64_t end = 0;
+    uint64_t pool_ofs = 0;
+    const void* pool_base = nullptr;
+    uint32_t tid = 0;
+    uint32_t tex_id = 0;
+    int w = 0, h = 0, format = 0;
+};
+struct OverlapEvent {
+    LiveTexRec a{}, b{};
+};
+constexpr size_t kRecentOverlaps = 16;
+std::mutex g_tex_range_mu;
+std::multimap<uint64_t, LiveTexRec> g_live_tex_ranges;
+uint64_t g_live_tex_max_len = 0;
+std::array<OverlapEvent, kRecentOverlaps> g_recent_overlaps{};
+uint64_t g_recent_overlaps_seq = 0;
+std::atomic<uint64_t> g_tex_partial_overlaps{0};
+std::atomic<uint64_t> g_tex_exact_aliases{0};
+std::atomic<uint64_t> g_tex_nested_aliases{0};
 
 constexpr size_t kRecentTexCreates = 64;
 constexpr size_t kFormatCensusMax = 192;
@@ -388,6 +438,98 @@ std::string device_info_summary() {
 
 void texture_pool_slots_add(int64_t delta) { g_tex_pool_slots.fetch_add(delta, std::memory_order_relaxed); }
 void texture_pool_handles_add(int64_t delta) { g_tex_pool_handles.fetch_add(delta, std::memory_order_relaxed); }
+void sampler_pool_slots_add(int64_t delta) { g_smp_pool_slots.fetch_add(delta, std::memory_order_relaxed); }
+void sampler_pool_handles_add(int64_t delta) { g_smp_pool_handles.fetch_add(delta, std::memory_order_relaxed); }
+
+void pool_note_use(MemoryPool* p, PoolUseKind kind) {
+    if (!p) return;
+    switch (kind) {
+        case PoolUseKind::TexPool: p->tex_pools.fetch_add(1, std::memory_order_relaxed); break;
+        case PoolUseKind::SmpPool: p->smp_pools.fetch_add(1, std::memory_order_relaxed); break;
+        case PoolUseKind::CmdMem: p->cmd_mem_adds.fetch_add(1, std::memory_order_relaxed); break;
+        case PoolUseKind::Event: p->events_bound.fetch_add(1, std::memory_order_relaxed); break;
+        case PoolUseKind::MapVirt: p->map_virt_refs.fetch_add(1, std::memory_order_relaxed); break;
+        case PoolUseKind::GpuAddr: p->gpu_addr_gets.fetch_add(1, std::memory_order_relaxed); break;
+    }
+}
+
+void nvn_obj_note(NvnObjKind kind, bool ok) {
+    const size_t idx = static_cast<size_t>(kind);
+    if (idx >= g_obj_stats.size()) return;
+    if (ok) g_obj_stats[idx].ok.fetch_add(1, std::memory_order_relaxed);
+    else g_obj_stats[idx].fail.fetch_add(1, std::memory_order_relaxed);
+}
+
+void nvn_obj_note_unlinked() { g_prog_set_unlinked.fetch_add(1, std::memory_order_relaxed); }
+
+void tex_range_add(const Texture* t) {
+    if (!t || !t->mem || !t->storage_size) return;
+    const uint64_t start = reinterpret_cast<uint64_t>(t->mem);
+    const uint64_t end = start + t->storage_size;
+    const MemoryPool* mp = host_of<MemoryPool>(t->b.pool);
+    LiveTexRec rec{};
+    rec.tex = t;
+    rec.start = start;
+    rec.end = end;
+    rec.pool_ofs = t->b.offset >= 0 ? static_cast<uint64_t>(t->b.offset) : 0;
+    rec.pool_base = mp ? static_cast<const void*>(mp->base) : static_cast<const void*>(t->mem);
+    rec.tid = static_cast<uint32_t>(GetCurrentThreadId());
+    rec.tex_id = t->id;
+    rec.w = t->b.width;
+    rec.h = t->b.height;
+    rec.format = t->b.format;
+
+    OverlapEvent hit{};
+    bool partial = false;
+    {
+        std::lock_guard<std::mutex> lk(g_tex_range_mu);
+        if (t->storage_size > g_live_tex_max_len) g_live_tex_max_len = t->storage_size;
+        const uint64_t min_start = start > g_live_tex_max_len ? start - g_live_tex_max_len : 0;
+        auto it = g_live_tex_ranges.lower_bound(min_start);
+        for (; it != g_live_tex_ranges.end() && it->first < end; ++it) {
+            const LiveTexRec& o = it->second;
+            if (o.end <= start || o.tex == t) continue;
+            if (o.start == start && o.end == end) {
+                g_tex_exact_aliases.fetch_add(1, std::memory_order_relaxed);
+            } else if ((o.start <= start && end <= o.end) || (start <= o.start && o.end <= end)) {
+                g_tex_nested_aliases.fetch_add(1, std::memory_order_relaxed);
+            } else if (!partial) {
+                partial = true;
+                hit.a = o;
+                hit.b = rec;
+                g_tex_partial_overlaps.fetch_add(1, std::memory_order_relaxed);
+                g_recent_overlaps[static_cast<size_t>(g_recent_overlaps_seq++ % kRecentOverlaps)] = hit;
+            }
+        }
+        g_live_tex_ranges.emplace(start, rec);
+    }
+    if (partial) {
+        static std::atomic<uint32_t> s_ov_logs{0};
+        if (s_ov_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+            NXLOG_W("nvn.pool",
+                    "LIVE TEXTURE PARTIAL OVERLAP in pool %p: old [tid %u] tex#%u %dx%d fmt=%d +0x%llx..+0x%llx vs new [tid %u] tex#%u %dx%d fmt=%d +0x%llx..+0x%llx",
+                    hit.b.pool_base, hit.a.tid, hit.a.tex_id, hit.a.w, hit.a.h, hit.a.format,
+                    static_cast<unsigned long long>(hit.a.pool_ofs),
+                    static_cast<unsigned long long>(hit.a.pool_ofs + (hit.a.end - hit.a.start)),
+                    hit.b.tid, hit.b.tex_id, hit.b.w, hit.b.h, hit.b.format,
+                    static_cast<unsigned long long>(hit.b.pool_ofs),
+                    static_cast<unsigned long long>(hit.b.pool_ofs + (hit.b.end - hit.b.start)));
+        }
+    }
+}
+
+void tex_range_remove(const Texture* t) {
+    if (!t || !t->mem || !t->storage_size) return;
+    const uint64_t start = reinterpret_cast<uint64_t>(t->mem);
+    std::lock_guard<std::mutex> lk(g_tex_range_mu);
+    auto [lo, hi] = g_live_tex_ranges.equal_range(start);
+    for (auto it = lo; it != hi; ++it) {
+        if (it->second.tex == t) {
+            g_live_tex_ranges.erase(it);
+            return;
+        }
+    }
+}
 
 void pool_note_failure(const char* api, const char* why, const void* pool_base, uint64_t pool_size, uint64_t offset,
                        uint64_t size, int w, int h, int format) {
@@ -443,6 +585,11 @@ void pool_note_placement(MemoryPool* p, uint64_t offset, uint64_t size, const ch
         copy_cstr(e.kind, sizeof e.kind, kind ? kind : "?");
     }
     p->placed_count.fetch_add(1, std::memory_order_relaxed);
+    if (kind) {
+        if (kind[0] == 't') p->tex_placed.fetch_add(1, std::memory_order_relaxed);
+        else if (kind[0] == 'b') p->buf_placed.fetch_add(1, std::memory_order_relaxed);
+        else if (kind[0] == 's') p->shader_placed.fetch_add(1, std::memory_order_relaxed);
+    }
     const uint64_t end = offset + size;
     uint64_t cur = p->placed_end.load(std::memory_order_relaxed);
     while (end > cur && !p->placed_end.compare_exchange_weak(cur, end, std::memory_order_relaxed)) {}
@@ -464,12 +611,58 @@ void pool_note_placement(MemoryPool* p, uint64_t offset, uint64_t size, const ch
 
 std::string recent_allocs_summary() {
     std::string out;
-    char b[320];
-    std::snprintf(b, sizeof b, "nvn state: texture pool handles %lld / %lld slots, nvn init failures %llu\n",
+    char b[384];
+    std::snprintf(b, sizeof b,
+                  "nvn state: texture pool handles %lld / %lld slots, sampler pool handles %lld / %lld slots, nvn init failures %llu, tex overlaps partial=%llu exact=%llu nested=%llu\n",
                   static_cast<long long>(g_tex_pool_handles.load(std::memory_order_relaxed)),
                   static_cast<long long>(g_tex_pool_slots.load(std::memory_order_relaxed)),
-                  static_cast<unsigned long long>(g_nvn_fail_total.load(std::memory_order_relaxed)));
+                  static_cast<long long>(g_smp_pool_handles.load(std::memory_order_relaxed)),
+                  static_cast<long long>(g_smp_pool_slots.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_nvn_fail_total.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_tex_partial_overlaps.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_tex_exact_aliases.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_tex_nested_aliases.load(std::memory_order_relaxed)));
     out += b;
+    {
+        std::string line = "nvn object census (ok/fail):";
+        for (size_t i = 0; i < g_obj_stats.size(); ++i) {
+            const uint64_t ok = g_obj_stats[i].ok.load(std::memory_order_relaxed);
+            const uint64_t fl = g_obj_stats[i].fail.load(std::memory_order_relaxed);
+            char tok[64];
+            std::snprintf(tok, sizeof tok, " %s=%llu/%llu", obj_kind_name(static_cast<NvnObjKind>(i)),
+                          static_cast<unsigned long long>(ok), static_cast<unsigned long long>(fl));
+            if (line.size() + std::strlen(tok) > 150) {
+                out += line + "\n";
+                line = "  ";
+            }
+            line += tok;
+        }
+        char unl[48];
+        std::snprintf(unl, sizeof unl, " set_shaders_unlinked=%llu",
+                      static_cast<unsigned long long>(g_prog_set_unlinked.load(std::memory_order_relaxed)));
+        line += unl;
+        out += line + "\n";
+    }
+    {
+        std::unique_lock<std::mutex> olk(g_tex_range_mu, std::try_to_lock);
+        if (olk.owns_lock() && g_recent_overlaps_seq) {
+            out += "nvn recent live texture partial overlaps (oldest to newest):\n";
+            const uint64_t count = std::min<uint64_t>(g_recent_overlaps_seq, kRecentOverlaps);
+            const uint64_t start = g_recent_overlaps_seq - count;
+            for (uint64_t i = start; i < g_recent_overlaps_seq; ++i) {
+                const OverlapEvent& ov = g_recent_overlaps[static_cast<size_t>(i % kRecentOverlaps)];
+                std::snprintf(b, sizeof b,
+                              "  pool=%p old=[tid %u tex#%u %dx%d fmt=%d +0x%llx..+0x%llx] vs new=[tid %u tex#%u %dx%d fmt=%d +0x%llx..+0x%llx]\n",
+                              ov.b.pool_base, ov.a.tid, ov.a.tex_id, ov.a.w, ov.a.h, ov.a.format,
+                              static_cast<unsigned long long>(ov.a.pool_ofs),
+                              static_cast<unsigned long long>(ov.a.pool_ofs + (ov.a.end - ov.a.start)),
+                              ov.b.tid, ov.b.tex_id, ov.b.w, ov.b.h, ov.b.format,
+                              static_cast<unsigned long long>(ov.b.pool_ofs),
+                              static_cast<unsigned long long>(ov.b.pool_ofs + (ov.b.end - ov.b.start)));
+                out += b;
+            }
+        }
+    }
     std::unique_lock<std::mutex> lk(g_recent_mu, std::try_to_lock);
     if (!lk.owns_lock()) {
         out += "nvn recent: (busy)\n";
@@ -531,19 +724,46 @@ std::string pool_fill_report() {
     std::shared_lock<std::shared_mutex> lk(g_pool_mu, std::try_to_lock);
     if (!lk.owns_lock()) return "graphics pools: (busy)\n";
     std::string out = "graphics pools (highest end of a texture or buffer placed in it / its size):\n";
-    size_t n = 0;
+    size_t n = 0, small_n = 0, virt_n = 0;
+    uint64_t small_bytes = 0, virt_bytes = 0;
     for (const auto& [gpu_base, p] : g_pools) {
-        if (p->is_virtual || p->size < (1ull << 20)) continue;
+        if (p->is_virtual) {
+            ++virt_n;
+            virt_bytes += p->size;
+            continue;
+        }
+        if (p->size < (1ull << 20)) {
+            ++small_n;
+            small_bytes += p->size;
+            continue;
+        }
         const uint64_t end = p->placed_end.load(std::memory_order_relaxed);
-        char b[256];
-        std::snprintf(b, sizeof b, "  pool %p, %llu MiB (flags 0x%x): %.1f MiB, %.1f%%, %llu placed\n", static_cast<void*>(p->base),
-                      static_cast<unsigned long long>(p->size >> 20), static_cast<unsigned>(p->flags), static_cast<double>(end) / (1 << 20),
-                      100.0 * static_cast<double>(end) / static_cast<double>(p->size),
-                      static_cast<unsigned long long>(p->placed_count.load(std::memory_order_relaxed)));
+        char b[384];
+        std::snprintf(b, sizeof b,
+                      "  pool %p, %llu MiB (flags 0x%x): %.1f MiB, %.1f%%, %llu placed (tex=%llu buf=%llu sh=%llu tp=%llu sp=%llu cmd=%llu ev=%llu mv=%llu addr=%llu)\n",
+                      static_cast<void*>(p->base), static_cast<unsigned long long>(p->size >> 20), static_cast<unsigned>(p->flags),
+                      static_cast<double>(end) / (1 << 20), 100.0 * static_cast<double>(end) / static_cast<double>(p->size),
+                      static_cast<unsigned long long>(p->placed_count.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(p->tex_placed.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(p->buf_placed.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(p->shader_placed.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(p->tex_pools.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(p->smp_pools.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(p->cmd_mem_adds.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(p->events_bound.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(p->map_virt_refs.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(p->gpu_addr_gets.load(std::memory_order_relaxed)));
         out += b;
         ++n;
     }
     if (!n) out += "  (none)\n";
+    if (small_n || virt_n) {
+        char b[192];
+        std::snprintf(b, sizeof b, "  other pools: %zu small (<1 MiB, total %llu KiB), %zu virtual (total %llu MiB)\n",
+                      small_n, static_cast<unsigned long long>(small_bytes >> 10),
+                      virt_n, static_cast<unsigned long long>(virt_bytes >> 20));
+        out += b;
+    }
     return out;
 }
 

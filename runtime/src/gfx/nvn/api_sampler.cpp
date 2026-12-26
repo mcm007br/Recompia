@@ -15,6 +15,7 @@
 #include <mutex>
 #include <unordered_set>
 
+#include "nvn_core.h"
 #include "nvn_impl.h"
 #include "nxrt/gauge.h"
 
@@ -246,8 +247,13 @@ float nvnSamplerBuilderGetLodSnap(const NVNsamplerBuilder* b) { return get_lodsn
 
 // ---- sampler entry points ----------------------------------------------------------------------------------------------------
 NVNboolean nvnSamplerInitialize(NVNsampler* s, const NVNsamplerBuilder* b) {
-    if (!s || !b) return 0;
+    if (!s || !b) {
+        be::pool_note_failure("nvnSamplerInitialize", !s ? "null sampler" : "null builder", nullptr, 0, 0, 0);
+        be::nvn_obj_note(be::NvnObjKind::Sampler, false);
+        return 0;
+    }
     write_params(s, read_params(b));
+    be::nvn_obj_note(be::NvnObjKind::Sampler, true);
     std::lock_guard<std::mutex> lk(g_live_mu);
     g_live.insert(reinterpret_cast<uintptr_t>(s));
     return 1;

@@ -114,6 +114,8 @@ void sampler_pool_gone(const SamplerPool* sp) {
     int64_t used = 0;
     for (uint8_t u : sp->used) used += u ? 1 : 0;
     g_sampler_handles.sub(used);
+    sampler_pool_handles_add(-used);
+    sampler_pool_slots_add(-static_cast<int64_t>(sp->count));
     g_sampler_pools.sub(1);
 }
 
@@ -141,17 +143,23 @@ uint8_t* buffer_host(const BufferData& d) {
 
 // ---- memory pools ---------------------------------------------------------------------------------------------------------------
 NVNboolean nvnMemoryPoolInitialize(NVNmemoryPool* pool, const NVNmemoryPoolBuilder* builder) {
-    if (!pool || !builder) return 0;
+    if (!pool || !builder) {
+        pool_note_failure("nvnMemoryPoolInitialize", !pool ? "null pool" : "null builder", nullptr, 0, 0, 0);
+        nvn_obj_note(NvnObjKind::MemoryPool, false);
+        return 0;
+    }
     const MemoryPoolBuilderInfo info = decode(builder);
     const bool is_virtual = (info.flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) != 0;
     if (info.size == 0 || info.size > kMaxPoolSize) {
         pool_note_failure("nvnMemoryPoolInitialize", "unusable size", info.storage, info.size, 0, info.size);
+        nvn_obj_note(NvnObjKind::MemoryPool, false);
         NXLOG_W(kTag, "nvnMemoryPoolInitialize: size %llu is not usable, pool not created",
                 static_cast<unsigned long long>(info.size));
         return 0;
     }
     if (!is_virtual && !info.storage) {
         pool_note_failure("nvnMemoryPoolInitialize", "non-virtual pool has no storage", nullptr, info.size, 0, info.size);
+        nvn_obj_note(NvnObjKind::MemoryPool, false);
         NXLOG_W(kTag, "nvnMemoryPoolInitialize: a non-virtual pool has no storage, pool not created");
         return 0;
     }
@@ -176,6 +184,7 @@ NVNboolean nvnMemoryPoolInitialize(NVNmemoryPool* pool, const NVNmemoryPoolBuild
     bind_guest(pool, p);
     g_memory_pools.add(1);
     g_memory_pool_bytes.add(static_cast<int64_t>(p->size));
+    nvn_obj_note(NvnObjKind::MemoryPool, true);
     return 1;
 }
 
@@ -211,8 +220,10 @@ void nvnMemoryPoolInvalidateMappedRange(const NVNmemoryPool* pool, ptrdiff_t off
 }
 
 NVNbufferAddress nvnMemoryPoolGetBufferAddress(const NVNmemoryPool* pool) {
-    const MemoryPool* p = pool_of_guest(pool);
-    return p ? p->gpu_base : 0;
+    MemoryPool* p = pool_of_guest(pool);
+    if (!p) return 0;
+    pool_note_use(p, PoolUseKind::GpuAddr);
+    return p->gpu_base;
 }
 
 // A request of nvnMemoryPoolMapVirtual: 40 bytes in the game's layout (MapVirtualTiles builds them): the physical pool, its offset,
@@ -229,13 +240,19 @@ static_assert(sizeof(MappingRequest) == 40, "NVNmappingRequest is 40 bytes");
 // the images take as they are); the mapping of tiles to physical memory therefore needs no action. The call succeeds.
 NVNboolean nvnMemoryPoolMapVirtual(NVNmemoryPool* pool, int count, const NVNmappingRequest* requests) {
     MemoryPool* vp = pool_of_guest(pool);
-    if (!vp || count < 0 || (count > 0 && !requests)) return 0;
+    if (!vp || count < 0 || (count > 0 && !requests)) {
+        pool_note_failure("nvnMemoryPoolMapVirtual", !vp ? "no virtual pool" : count < 0 ? "negative count" : "null requests",
+                          vp ? vp->base : nullptr, vp ? vp->size : 0, 0, count > 0 ? static_cast<uint64_t>(count) : 0);
+        nvn_obj_note(NvnObjKind::MapVirtual, false);
+        return 0;
+    }
     static std::atomic<int> logged{0};
     const MappingRequest* r = reinterpret_cast<const MappingRequest*>(requests);
     for (int i = 0; i < count; ++i) {
         if (r[i].virtual_offset < 0 || r[i].size == 0) continue;
         const uint64_t v0 = static_cast<uint64_t>(r[i].virtual_offset), v1 = v0 + r[i].size;
         MemoryPool* phys = host_of<MemoryPool>(reinterpret_cast<const void*>(static_cast<uintptr_t>(r[i].physical_pool)));
+        if (phys) pool_note_use(phys, PoolUseKind::MapVirt);
         if (logged.load() < 8) {
             logged.fetch_add(1);
             NXLOG_I("nvn", "nvnMemoryPoolMapVirtual: virtual 0x%llx + 0x%llx <- physical pool %p + 0x%llx (storage class %d)%s", static_cast<unsigned long long>(v0),
@@ -264,6 +281,7 @@ NVNboolean nvnMemoryPoolMapVirtual(NVNmemoryPool* pool, int count, const NVNmapp
         }
         virtual_textures_remapped(vp, v0, r[i].size);
     }
+    nvn_obj_note(NvnObjKind::MapVirtual, true);
     return 1;
 }
 
@@ -279,17 +297,23 @@ NVNmemoryPoolFlags nvnMemoryPoolGetFlags(const NVNmemoryPool* pool) {
 
 // ---- buffers ------------------------------------------------------------------------------------------------------------------
 NVNboolean nvnBufferInitialize(NVNbuffer* buffer, const NVNbufferBuilder* builder) {
-    if (!buffer || !builder) return 0;
+    if (!buffer || !builder) {
+        pool_note_failure("nvnBufferInitialize", !buffer ? "null buffer" : "null builder", nullptr, 0, 0, 0);
+        nvn_obj_note(NvnObjKind::Buffer, false);
+        return 0;
+    }
     const BufferBuilderInfo info = decode(builder);
     MemoryPool* pool = pool_of_guest(info.pool);
     if (!pool || info.offset < 0) {
         pool_note_failure("nvnBufferInitialize", !pool ? "no pool" : "negative offset", pool ? pool->base : nullptr,
                           pool ? pool->size : 0, info.offset >= 0 ? static_cast<uint64_t>(info.offset) : 0, info.size);
+        nvn_obj_note(NvnObjKind::Buffer, false);
         return 0;
     }
     const uint64_t off = static_cast<uint64_t>(info.offset);
     if (off > pool->size || info.size > pool->size - off) {
         pool_note_failure("nvnBufferInitialize", "does not fit in pool", pool->base, pool->size, off, info.size);
+        nvn_obj_note(NvnObjKind::Buffer, false);
         NXLOG_W(kTag, "nvnBufferInitialize: %llu+%llu bytes do not fit in a pool of %llu, buffer not created",
                 static_cast<unsigned long long>(off), static_cast<unsigned long long>(info.size),
                 static_cast<unsigned long long>(pool->size));
@@ -304,6 +328,7 @@ NVNboolean nvnBufferInitialize(NVNbuffer* buffer, const NVNbufferBuilder* builde
     d.magic = kBufferMagic;
     buffer_store(buffer, d);
     if (!was_live) g_buffers.add(1);
+    nvn_obj_note(NvnObjKind::Buffer, true);
     pool_note_placement(pool, off, info.size, "buffer");
     if (gpu::active()) gpu::prefetch_pool(pool);   // a pool that backs a buffer is going to be read by the GPU: import it in the background
     return 1;
@@ -389,12 +414,17 @@ bool pool_reg_skip_same() {
 }
 
 NVNboolean nvnTexturePoolInitialize(NVNtexturePool* pool, const NVNmemoryPool* memory, ptrdiff_t offset, int count) {
-    if (!pool) return 0;
+    if (!pool) {
+        pool_note_failure("nvnTexturePoolInitialize", "null pool", nullptr, 0, 0, 0);
+        nvn_obj_note(NvnObjKind::TexturePool, false);
+        return 0;
+    }
     MemoryPool* mem = pool_of_guest(memory);
     if (!mem || count < 0) {
         pool_note_failure("nvnTexturePoolInitialize", !mem ? "no memory pool" : "negative count", mem ? mem->base : nullptr,
                           mem ? mem->size : 0, offset >= 0 ? static_cast<uint64_t>(offset) : 0,
                           count > 0 ? static_cast<uint64_t>(count) : 0);
+        nvn_obj_note(NvnObjKind::TexturePool, false);
         NVN_WARN_ONCE("nvnTexturePoolInitialize: the memory pool is not a live pool or the count is negative; pool not created");
         return 0;
     }
@@ -412,6 +442,8 @@ NVNboolean nvnTexturePoolInitialize(NVNtexturePool* pool, const NVNmemoryPool* m
     bind_guest(pool, tp);
     texture_pool_slots_add(count);
     g_texture_pools.add(1);
+    pool_note_use(mem, PoolUseKind::TexPool);
+    nvn_obj_note(NvnObjKind::TexturePool, true);
     return 1;
 }
 
@@ -492,9 +524,17 @@ int nvnTexturePoolGetSize(const NVNtexturePool* pool) {
 
 // ---- sampler pools ----------------------------------------------------------------------------------------------------------
 NVNboolean nvnSamplerPoolInitialize(NVNsamplerPool* pool, const NVNmemoryPool* memory, ptrdiff_t offset, int count) {
-    if (!pool) return 0;
+    if (!pool) {
+        pool_note_failure("nvnSamplerPoolInitialize", "null pool", nullptr, 0, 0, 0);
+        nvn_obj_note(NvnObjKind::SamplerPool, false);
+        return 0;
+    }
     MemoryPool* mem = pool_of_guest(memory);
     if (!mem || count < 0) {
+        pool_note_failure("nvnSamplerPoolInitialize", !mem ? "no memory pool" : "negative count", mem ? mem->base : nullptr,
+                          mem ? mem->size : 0, offset >= 0 ? static_cast<uint64_t>(offset) : 0,
+                          count > 0 ? static_cast<uint64_t>(count) : 0);
+        nvn_obj_note(NvnObjKind::SamplerPool, false);
         NVN_WARN_ONCE("nvnSamplerPoolInitialize: the memory pool is not a live pool or the count is negative; pool not created");
         return 0;
     }
@@ -511,7 +551,10 @@ NVNboolean nvnSamplerPoolInitialize(NVNsamplerPool* pool, const NVNmemoryPool* m
     sp->used.resize(static_cast<size_t>(count), 0);
     owner_slot_set(pool, reinterpret_cast<uint64_t>(memory));
     bind_guest(pool, sp);
+    sampler_pool_slots_add(count);
     g_sampler_pools.add(1);
+    pool_note_use(mem, PoolUseKind::SmpPool);
+    nvn_obj_note(NvnObjKind::SamplerPool, true);
     return 1;
 }
 
@@ -530,6 +573,8 @@ void sampler_pool_store(const NVNsamplerPool* pool, int id, const SamplerInfo& i
     SamplerPool* sp = host_of<SamplerPool>(pool);
     if (!sp) return;
     if (id < 0 || id >= sp->count) {
+        pool_note_failure("nvnSamplerPoolRegister", "sampler id out of range", sp->mem ? sp->mem->base : nullptr,
+                          sp->mem ? sp->mem->size : 0, static_cast<uint64_t>(id), static_cast<uint64_t>(sp->count));
         NVN_WARN_ONCE("nvnSamplerPoolRegister: a sampler id outside the pool is ignored");
         return;
     }
@@ -548,7 +593,10 @@ void sampler_pool_store(const NVNsamplerPool* pool, int id, const SamplerInfo& i
     std::unique_lock lk(sp->lock);
     sp->entries[static_cast<size_t>(id)] = info;
     be::g_bind_gen.fetch_add(1, std::memory_order_relaxed);
-    if (!sp->used[static_cast<size_t>(id)]) g_sampler_handles.add(1);
+    if (!sp->used[static_cast<size_t>(id)]) {
+        g_sampler_handles.add(1);
+        sampler_pool_handles_add(1);
+    }
     sp->used[static_cast<size_t>(id)] = 1;
 }
 

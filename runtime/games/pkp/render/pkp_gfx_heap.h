@@ -3,6 +3,7 @@
 // 1920x1080 targets; play mode's render resolution (pkp_play.cpp) grows them, and the arena they come from, by what the larger targets need.
 #pragma once
 #include <cstdint>
+#include <string>
 
 #include "core/pkp_hook_set.h"
 
@@ -23,5 +24,8 @@ GfxHeapPlan gfx_heap_plan(int w, int h);
 
 // Registers the two hooks (only when the plan grows a pool) and logs the plan. Call before the guest boots.
 void gfx_heap_install(uint64_t base, const GfxHeapPlan& plan, HookSet& hooks);
+
+// Summary of the 5 guest memory regions captured at boot and whether the pool/arena hooks modified them (for load-failure diagnostics).
+std::string gfx_arena_report();
 
 }  // namespace nxrt::games::pkp

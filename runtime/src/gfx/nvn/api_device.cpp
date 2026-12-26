@@ -325,10 +325,15 @@ NVNboolean nvnQueueWaitSync(NVNqueue* queue, const NVNsync* sync) {
 
 // ---- sync ---------------------------------------------------------------------------------------------------------------
 NVNboolean nvnSyncInitialize(NVNsync* sync, NVNdevice*) {
-    if (!sync) return 0;
+    if (!sync) {
+        be::pool_note_failure("nvnSyncInitialize", "null sync", nullptr, 0, 0, 0);
+        be::nvn_obj_note(be::NvnObjKind::Sync, false);
+        return 0;
+    }
     const bool was_live = be::host_of<be::Sync>(sync) != nullptr;   // initialised over a live sync: replaced, not added
     be::bind_guest(sync, new be::Sync());
     if (!was_live) g_syncs.add(1);
+    be::nvn_obj_note(be::NvnObjKind::Sync, true);
     return 1;
 }
 
@@ -374,13 +379,19 @@ uint32_t* event_word(const be::Event* e) {
 }
 
 NVNboolean nvnEventInitialize(NVNevent* event, const NVNeventBuilder* builder) {
-    if (!event) return 0;
+    if (!event) {
+        be::pool_note_failure("nvnEventInitialize", "null event", nullptr, 0, 0, 0);
+        be::nvn_obj_note(be::NvnObjKind::Event, false);
+        return 0;
+    }
     const EventBuilderInfo info = builder ? decode(builder) : EventBuilderInfo{};
     auto* e = new be::Event();
     e->pool = be::host_of<be::MemoryPool>(info.pool);
     e->guest_pool = info.pool;
     e->offset = info.offset;
     be::bind_guest(event, e);
+    be::pool_note_use(e->pool, be::PoolUseKind::Event);
+    be::nvn_obj_note(be::NvnObjKind::Event, true);
     return 1;
 }
 
@@ -415,7 +426,11 @@ ptrdiff_t nvnEventGetMemoryOffset(const NVNevent* event) {
 
 // ---- window -------------------------------------------------------------------------------------------------------------
 NVNboolean nvnWindowInitialize(NVNwindow* window, const NVNwindowBuilder* builder) {
-    if (!window) return 0;
+    if (!window) {
+        be::pool_note_failure("nvnWindowInitialize", "null window", nullptr, 0, 0, 0);
+        be::nvn_obj_note(be::NvnObjKind::Window, false);
+        return 0;
+    }
     const WindowBuilderInfo info = builder ? decode(builder) : WindowBuilderInfo{};
     if (be::Window* old = be::host_of<be::Window>(window)) window_gone(old);   // initialised over a live window: the old one is replaced
     auto* w = new be::Window();
@@ -432,6 +447,7 @@ NVNboolean nvnWindowInitialize(NVNwindow* window, const NVNwindowBuilder* builde
     be::bind_guest(window, w);
     g_windows.add(1);
     g_window_textures.add(static_cast<int64_t>(w->textures.size()));
+    be::nvn_obj_note(be::NvnObjKind::Window, true);
     return 1;
 }
 

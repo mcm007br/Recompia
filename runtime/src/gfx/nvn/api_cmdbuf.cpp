@@ -258,12 +258,18 @@ void command_buffer_gone(const CommandBuffer* cb) {
 }
 
 NVNboolean nvnCommandBufferInitialize(NVNcommandBuffer* c, NVNdevice* device) {
+    if (!c) {
+        pool_note_failure("nvnCommandBufferInitialize", "null cmdbuf", nullptr, 0, 0, 0);
+        nvn_obj_note(NvnObjKind::CommandBuffer, false);
+        return 0;
+    }
     if (CommandBuffer* old = cb_of(c)) command_buffer_gone(old);   // initialised over a live one: the old one is replaced
     auto* cb = new CommandBuffer();
     cb->device = host_of<Device>(device);
     cb->guest = reinterpret_cast<uint64_t>(c);
     bind_guest(c, cb);
     g_command_buffers.add(1);
+    nvn_obj_note(NvnObjKind::CommandBuffer, true);
     return 1;
 }
 
@@ -319,7 +325,8 @@ void* nvnCommandBufferGetMemoryCallbackData(const NVNcommandBuffer* c) {
 void nvnCommandBufferAddCommandMemory(NVNcommandBuffer* c, const NVNmemoryPool* pool, ptrdiff_t offset, size_t size) {
     CommandBuffer* cb = cb_of(c);
     if (!cb) return;
-    const MemoryPool* mp = host_of<MemoryPool>(pool);
+    MemoryPool* mp = host_of<MemoryPool>(pool);
+    pool_note_use(mp, PoolUseKind::CmdMem);
     std::lock_guard<CbLock> lk(cb->lock);
     const uint64_t addr = mp ? mp->gpu_base + static_cast<uint64_t>(offset) : static_cast<uint64_t>(offset);
     cb->command_blocks.push_back({addr, static_cast<uint64_t>(offset), size});

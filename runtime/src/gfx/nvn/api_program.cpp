@@ -91,10 +91,15 @@ void report_missing(const uint8_t* code, const uint8_t* control) {
 
 NVNboolean nvnProgramInitialize(NVNprogram* program, NVNdevice* device) {
     (void)device;   // the program needs no device state of its own
-    if (!program) return 0;
+    if (!program) {
+        pool_note_failure("nvnProgramInitialize", "null program", nullptr, 0, 0, 0);
+        nvn_obj_note(NvnObjKind::Program, false);
+        return 0;
+    }
     const bool was_live = host_of<Program>(program) != nullptr;   // initialised over a live program: replaced, not added
     bind_guest(program, new Program());
     if (!was_live) g_programs.add(1);
+    nvn_obj_note(NvnObjKind::Program, true);
     return 1;
 }
 
@@ -110,14 +115,20 @@ void nvnProgramSetDebugLabel(NVNprogram* program, const char* label) {
 
 NVNboolean nvnProgramSetShaders(NVNprogram* program, int count, const NVNshaderData* shaders) {
     Program* p = host_of<Program>(program);
-    if (!p) return 0;
+    if (!p) {
+        pool_note_failure("nvnProgramSetShaders", "no host program", nullptr, 0, 0, count > 0 ? static_cast<uint64_t>(count) : 0);
+        nvn_obj_note(NvnObjKind::ProgramSetShaders, false);
+        return 0;
+    }
     std::lock_guard<std::mutex> lk(p->retry_mu);
     // Null GPU (install_null_backend): nothing runs a program and no shader cache is open. The program is accepted unlinked, without a
     // lookup: a failed SetShaders makes the game rebuild the shader on every bind (accept_unlinked below).
     if (!gpu::active()) {
         ++p->serial;
         p->linked = false;
-        return (count > 0 && !shaders) ? 0 : 1;
+        const bool ok = !(count > 0 && !shaders);
+        nvn_obj_note(NvnObjKind::ProgramSetShaders, ok);
+        return ok ? 1 : 0;
     }
     const uint64_t gen = shader_cache().generation();   // before the lookups: a rescan during them makes the next bind look again
     p->pending.clear();
@@ -131,7 +142,11 @@ NVNboolean nvnProgramSetShaders(NVNprogram* program, int count, const NVNshaderD
     ++p->serial;
     p->linked = false;
     p->gpl_bound.store(0, std::memory_order_relaxed);
-    if (count > 0 && !shaders) return 0;
+    if (count > 0 && !shaders) {
+        pool_note_failure("nvnProgramSetShaders", "null shaders array", nullptr, 0, 0, static_cast<uint64_t>(count));
+        nvn_obj_note(NvnObjKind::ProgramSetShaders, false);
+        return 0;
+    }
 
     bool all_found = true;
     bool addresses_ok = true;     // every stage had a code and a control address (the block is just not in the cache)
@@ -179,7 +194,11 @@ NVNboolean nvnProgramSetShaders(NVNprogram* program, int count, const NVNshaderD
     // failed SetShaders as "shader not built" and rebuilds it (programs, buffer allocations out of its pool allocator) on every bind, which costs
     // milliseconds per attempt under the allocator's lock and grows without bound (S18). [nvn] accept_unlinked = 0 restores the old return value.
     static const bool accept_unlinked = config_get_bool("nvn", "accept_unlinked", true);
-    return (all_found || (accept_unlinked && addresses_ok)) ? 1 : 0;
+    if (!all_found) nvn_obj_note_unlinked();
+    const bool ret_ok = (all_found || (accept_unlinked && addresses_ok));
+    nvn_obj_note(NvnObjKind::ProgramSetShaders, ret_ok);
+    if (!ret_ok) pool_note_failure("nvnProgramSetShaders", addresses_ok ? "unlinked (accept_unlinked=0)" : "bad stage address", nullptr, 0, 0, static_cast<uint64_t>(count));
+    return ret_ok ? 1 : 0;
 }
 
 }  // namespace
@@ -226,6 +245,8 @@ NVNboolean nvnProgramSetShadersExt(NVNprogram* program, int count, const ShaderD
     if (count > 0 && !shaders) return nvnProgramSetShaders(program, count, nullptr);
     NVNshaderData plain[6]{};
     if (count < 0 || count > 6) {
+        pool_note_failure("nvnProgramSetShadersExt", "invalid stage count", nullptr, 0, 0, count > 0 ? static_cast<uint64_t>(count) : 0);
+        nvn_obj_note(NvnObjKind::ProgramSetShaders, false);
         NXLOG_W("nvn", "nvnProgramSetShadersExt: %d stages (at most 6)", count);
         return 0;
     }

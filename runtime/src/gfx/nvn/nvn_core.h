@@ -185,6 +185,22 @@ struct MemoryPool : Obj {
     std::atomic<uint64_t> placed_end{0};
     std::atomic<uint64_t> placed_count{0};
     std::atomic<uint32_t> fill_logged{0};
+    // Per-pool usage breakdown so "0 placed" pools show whether anything else (descriptors, command memory, events, virtual maps, raw GPU addresses) used them.
+    std::atomic<uint64_t> tex_placed{0};
+    std::atomic<uint64_t> buf_placed{0};
+    std::atomic<uint64_t> shader_placed{0};
+    std::atomic<uint64_t> tex_pools{0};
+    std::atomic<uint64_t> smp_pools{0};
+    std::atomic<uint64_t> cmd_mem_adds{0};
+    std::atomic<uint64_t> events_bound{0};
+    std::atomic<uint64_t> map_virt_refs{0};
+    std::atomic<uint64_t> gpu_addr_gets{0};
+};
+
+enum class PoolUseKind : uint8_t { TexPool, SmpPool, CmdMem, Event, MapVirt, GpuAddr };
+enum class NvnObjKind : uint8_t {
+    MemoryPool = 0, Buffer, TexturePool, SamplerPool, Sampler, Program, ProgramSetShaders,
+    CommandBuffer, Sync, Event, Window, MapVirtual, Count
 };
 
 // A GPU address resolved to its pool.
@@ -204,9 +220,19 @@ void pool_note_placement(MemoryPool* p, uint64_t offset, uint64_t size, const ch
 // Records an NVN resource creation or registration failure in a small ring for recent_allocs_summary(). Any thread.
 void pool_note_failure(const char* api, const char* why, const void* pool_base, uint64_t pool_size, uint64_t offset,
                        uint64_t size, int w = 0, int h = 0, int format = 0);
-// Live texture-pool capacity and registered handle count (for recent_allocs_summary()). Any thread.
+// Live texture-pool / sampler-pool capacity and registered handle counts (for recent_allocs_summary()). Any thread.
 void texture_pool_slots_add(int64_t delta);
 void texture_pool_handles_add(int64_t delta);
+void sampler_pool_slots_add(int64_t delta);
+void sampler_pool_handles_add(int64_t delta);
+// Per-pool usage and non-texture NVN object creation/failure census. Any thread.
+void pool_note_use(MemoryPool* p, PoolUseKind kind);
+void nvn_obj_note(NvnObjKind kind, bool ok);
+void nvn_obj_note_unlinked();
+// Live non-virtual pool texture range tracking for partial-overlap detection (catches guest pool allocator races vs clean rollback). Any thread.
+struct Texture;
+void tex_range_add(const Texture* t);
+void tex_range_remove(const Texture* t);
 // The fill of every live pool of 1 MiB and up, one line each (the freeze dump's and the crash report's "graphics pools" section). Never blocks.
 std::string pool_fill_report();
 // Recent placements, any NVN creation failures, and texture-pool occupancy. Never blocks.

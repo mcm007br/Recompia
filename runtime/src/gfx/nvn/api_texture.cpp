@@ -258,6 +258,7 @@ NVNboolean nvnTextureInitialize(NVNtexture* texture, const NVNtextureBuilder* bu
     const bool was_live = tex_of(texture) != nullptr;        // initialized over a live texture: replaced, not added
 
     if (Texture* old = tex_of(texture)) {                    // initialized twice: the old one goes
+        be::tex_range_remove(old);
         be::texture_registry_remove(old);
         be::texture_registry_remove_virtual(old);
         old->destroyed.store(true);
@@ -266,6 +267,7 @@ NVNboolean nvnTextureInitialize(NVNtexture* texture, const NVNtextureBuilder* bu
     be::bind_guest(texture, t);                              // the guest object takes the one reference of t
     if (!was_live) g_textures.add(1);
     be::tex_note_create("init", true, "", t->id, info, fmt_name, L.levels, L.layers, L.storage_size, L.alignment, pool, was_live);
+    be::tex_range_add(t);
     be::texture_registry_add(t);
     be::texture_registry_add_virtual(t);
     be::tev(t, "init", static_cast<uint64_t>(info.offset), t->storage_size);
@@ -285,6 +287,7 @@ void nvnTextureFinalize(NVNtexture* texture) {
                            t->storage_size, t->id, t->b.width, t->b.height, t->b.format);
     be::tev(t, "finalize");
     be::tex_note_finalize(t->b.format);
+    be::tex_range_remove(t);
     t->destroyed.store(true);
     gpu::release_texture_gpu(t);
     be::texture_registry_remove(t);

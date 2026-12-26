@@ -30,9 +30,13 @@
 #include "core/pkp_guest.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <string>
 
 #include "nxrt/config.h"
 #include "nxrt/hooks.h"
@@ -102,8 +106,14 @@ bool fits(const GfxHeapPlan& p) {
 
 struct Heap {
     GfxHeapPlan plan;                           // fixed before the guest boots; both hooks read it
+    bool pools_patched = false;
     std::atomic<bool> warned_cfg{false}, warned_arena{false};
     std::atomic<uint64_t> cfg_calls{0}, arena_calls{0};
+    std::mutex snap_mu;
+    bool have_regions = false;
+    uint64_t regions_struct = 0;
+    std::array<std::pair<uint64_t, uint64_t>, 5> regions{};   // {size, align}
+    uint64_t cfg_general = 0, cfg_rt = 0, cfg_shader = 0;
 };
 Heap& heap() {
     static Heap h;
@@ -112,6 +122,33 @@ Heap& heap() {
 
 using guest::rd;
 using guest::wr;
+
+void capture_regions(uint64_t x3) {
+    Heap& hp = heap();
+    if (!x3 || !mem::is_mapped(x3, 5 * 0x18)) return;
+    std::lock_guard<std::mutex> lk(hp.snap_mu);
+    hp.regions_struct = x3;
+    for (uint64_t i = 0; i < 5; ++i) {
+        const uint64_t r = x3 + i * 0x18;
+        hp.regions[static_cast<size_t>(i)] = {rd<uint64_t>(r), rd<uint64_t>(r + 8)};
+    }
+    hp.have_regions = true;
+}
+
+int hook_arena_observe(::Ctx* c, uint64_t, void*) {
+    Heap& hp = heap();
+    if (hp.arena_calls.fetch_add(1) == 0 && c->x[3]) {
+        capture_regions(c->x[3]);
+        for (uint64_t i = 0; i < 5; ++i) {
+            const uint64_t r = c->x[3] + i * 0x18;
+            if (!mem::is_mapped(r, 16)) break;
+            NXLOG_I(kTag, "graphics arena (unhooked): region %llu: %llu MiB (0x%llx), alignment 0x%llx",
+                    static_cast<unsigned long long>(i), static_cast<unsigned long long>(rd<uint64_t>(r) >> 20),
+                    static_cast<unsigned long long>(rd<uint64_t>(r)), static_cast<unsigned long long>(rd<uint64_t>(r + 8)));
+        }
+    }
+    return 0;
+}
 
 int hook_pass_config(::Ctx* c, uint64_t, void*) {
     Heap& hp = heap();
@@ -128,6 +165,12 @@ int hook_pass_config(::Ctx* c, uint64_t, void*) {
     wr<uint64_t>(sp + kRtOff, hp.plan.rt);
     if (hp.cfg_calls.fetch_add(1) == 0) {
         const uint64_t sh = mem::is_mapped(sp + kShaderOff, 8) ? rd<uint64_t>(sp + kShaderOff) : 0;
+        {
+            std::lock_guard<std::mutex> lk(hp.snap_mu);
+            hp.cfg_general = hp.plan.general;
+            hp.cfg_rt = hp.plan.rt;
+            hp.cfg_shader = sh;
+        }
         NXLOG_I(kTag, "graphics pools: general %llu MiB, render targets %llu MiB (shader slot %llu MiB)",
                 static_cast<unsigned long long>(hp.plan.general / kMiB),
                 static_cast<unsigned long long>(hp.plan.rt / kMiB), static_cast<unsigned long long>(sh / kMiB));
@@ -150,6 +193,7 @@ int hook_arena_config(::Ctx* c, uint64_t, void*) {
         NXLOG_I(kTag, "graphics arena: 0x%llx bytes (game heap %llu MiB, told memory %llu MiB)", static_cast<unsigned long long>(hp.plan.arena),
                 static_cast<unsigned long long>(svc_current_heap_size() >> 20), static_cast<unsigned long long>(svc_total_memory() >> 20));
     if (hp.arena_calls.load() == 1) {   // the five regions main+0x249600 allocates in turn (size, alignment at +0x18 steps); the first that fails ends init
+        capture_regions(c->x[3]);
         for (uint64_t i = 0; i < 5; ++i) {
             const uint64_t r = c->x[3] + i * 0x18;
             if (!mem::is_mapped(r, 16)) break;
@@ -184,9 +228,12 @@ void gfx_heap_install(uint64_t base, const GfxHeapPlan& plan, HookSet& hooks) {
     Heap& hp = heap();
     hp.plan = plan;
     if (plan.extra_general == 0 && plan.extra_rt == 0) {
+        hp.pools_patched = false;
+        hooks.add_mid(base + kArenaConfig, &hook_arena_observe);   // read-only: captures the 5 regions for failure diagnostics
         NXLOG_I(kTag, "graphics pools: the console's (game targets %dx%d), not hooked", plan.w, plan.h);
         return;
     }
+    hp.pools_patched = true;
     hooks.add_mid(base + kPassConfig, &hook_pass_config);
     hooks.add_mid(base + kArenaConfig, &hook_arena_config);
     // #1289: the arena comes out of the heap the game sets from the told memory; a told memory sized for the console's arena
@@ -216,6 +263,41 @@ void gfx_heap_install(uint64_t base, const GfxHeapPlan& plan, HookSet& hooks) {
             plan.w, plan.h, static_cast<unsigned long long>(plan.extra_general / kMiB), static_cast<unsigned long long>(plan.general / kMiB),
             static_cast<unsigned long long>(plan.extra_rt / kMiB), static_cast<unsigned long long>(plan.rt / kMiB),
             static_cast<unsigned long long>(plan.arena), static_cast<unsigned long long>((plan.extra_general + plan.extra_rt) / kMiB));
+}
+
+std::string gfx_arena_report() {
+    Heap& hp = heap();
+    std::unique_lock<std::mutex> lk(hp.snap_mu, std::try_to_lock);
+    if (!lk.owns_lock()) return "guest arena: (busy)\n";
+    std::string out;
+    char b[256];
+    std::snprintf(b, sizeof b,
+                  "guest arena: targets=%dx%d pools_patched=%d (general=%lluM rt=%lluM shader=%lluM) cfg_calls=%llu arena_calls=%llu\n",
+                  hp.plan.w, hp.plan.h, hp.pools_patched ? 1 : 0,
+                  static_cast<unsigned long long>((hp.cfg_general ? hp.cfg_general : hp.plan.general) / kMiB),
+                  static_cast<unsigned long long>((hp.cfg_rt ? hp.cfg_rt : hp.plan.rt) / kMiB),
+                  static_cast<unsigned long long>(hp.cfg_shader / kMiB),
+                  static_cast<unsigned long long>(hp.cfg_calls.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(hp.arena_calls.load(std::memory_order_relaxed)));
+    out += b;
+    if (hp.have_regions) {
+        uint64_t sum = 0;
+        for (size_t i = 0; i < 5; ++i) {
+            sum += hp.regions[i].first;
+            std::snprintf(b, sizeof b, "  region %zu: %llu MiB (0x%llx), align 0x%llx\n",
+                          i, static_cast<unsigned long long>(hp.regions[i].first >> 20),
+                          static_cast<unsigned long long>(hp.regions[i].first),
+                          static_cast<unsigned long long>(hp.regions[i].second));
+            out += b;
+        }
+        std::snprintf(b, sizeof b, "  regions total: %llu MiB (0x%llx), config struct @ 0x%llx\n",
+                      static_cast<unsigned long long>(sum >> 20), static_cast<unsigned long long>(sum),
+                      static_cast<unsigned long long>(hp.regions_struct));
+        out += b;
+    } else {
+        out += "  (regions not yet captured)\n";
+    }
+    return out;
 }
 
 }  // namespace nxrt::games::pkp

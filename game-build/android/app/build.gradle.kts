@@ -46,8 +46,8 @@ android {
         applicationId = "org.recompia.pkp"
         minSdk = 30
         targetSdk = 35
-        versionCode = releaseVersion?.let { (it[0] * 100 + it[1]) * 1_000_000 + it[2] * 10_000 } ?: 16000600   // (major*100 + minor)*10^6 + patch*10^4 + sub*100
-        versionName = releaseVersion?.joinToString(".") ?: "0.16.0.6"
+        versionCode = releaseVersion?.let { (it[0] * 100 + it[1]) * 1_000_000 + it[2] * 10_000 } ?: 16000700   // (major*100 + minor)*10^6 + patch*10^4 + sub*100
+        versionName = releaseVersion?.joinToString(".") ?: "0.16.0.7"
         // Test entry points (fake builder, "Build from exefs only", shader test size): false here so R8 drops them and the
         // resource shrinker drops their strings; true for debug and internalTest.
         buildConfigField("boolean", "TEST_ENTRY_POINTS", "false")
